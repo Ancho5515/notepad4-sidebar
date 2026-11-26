@@ -1,0 +1,7 @@
+Notepad4 Sidebar 便携包
+
+本包包含 Notepad4 Sidebar 和使用说明。独立安装的 Notepad4 由其原项目提供：
+https://github.com/zufuliu/notepad4
+
+Sidebar 调用 Windows 系统库，Release 将 Visual C++ 运行库静态链接到程序中。
+原版 Notepad4 的许可及第三方声明请查看原发行包。本包未附加新的源码许可。
