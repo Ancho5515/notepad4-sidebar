@@ -7,6 +7,7 @@
 - [Notepad4](https://github.com/zufuliu/notepad4)：官方原项目。
 - [多标签需求 #165](https://github.com/zufuliu/notepad4/issues/165)：官方多标签需求与结构讨论。该项目的真正多文档改造与本项目的外部窗口管理是不同实现路线。
 - [Notepad4 主程序源码](https://github.com/zufuliu/notepad4/blob/main/src/Notepad4.cpp)：主窗口、编辑器创建及消息处理。目标版本的类名和行为仍要以本地程序验证。
+- [v26.10r6392 主窗口定义](https://github.com/zufuliu/notepad4/blob/v26.10r6392/src/Notepad4.h)：`WC_NOTEPAD4` 定义为 `Notepad4`。
 
 本项目通过公开窗口接口配合原程序，不依赖 MultiPad4 或其插件，不包含原版 Notepad4 二进制。
 
@@ -19,10 +20,12 @@
 | [SetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setforegroundwindow) | 激活和系统前台权限限制 |
 | [SetWindowPos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos) | 定位、尺寸和 Z 顺序；不激活及异步参数 |
 | [ShowWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow) | 显示状态转换的原生语义 |
+| [ShowWindowAsync](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindowasync) | 排队请求恢复和最小化，无需等待编辑器处理 |
 | [GetWindowPlacement](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowplacement) | 获取当前显示状态和原生还原信息 |
 | [WINDOWPLACEMENT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement) | 与屏幕定位坐标不同的放置坐标规则 |
 | [IsZoomed](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iszoomed) | 检测原生最大化，不能代替逻辑组状态 |
 | [GetWindowRect](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowrect) | 屏幕矩形、DPI 虚拟化、不可见边框和 DWM 可见边界 |
+| [DWM 窗口属性](https://learn.microsoft.com/en-us/windows/win32/api/dwmapi/ne-dwmapi-dwmwindowattribute) | 可见边界和隐藏在其他桌面的窗口 |
 | [High DPI 开发说明](https://learn.microsoft.com/en-us/windows/win32/hidpi/high-dpi-desktop-application-development-on-windows) | 跨显示器缩放需要显式处理 |
 | [SHAppBarMessage](https://learn.microsoft.com/en-us/windows/win32/api/shellapi/nf-shellapi-shappbarmessage) | AppBar 与系统工作区；用于说明为什么不能拿全局预留替代单组布局 |
 

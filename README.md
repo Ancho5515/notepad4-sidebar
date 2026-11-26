@@ -1,60 +1,43 @@
 # Notepad4 Sidebar
 
-为原版 Notepad4 提供左侧竖向标签栏的独立 Windows 配套程序。
+Notepad4 Sidebar 是 Windows 11 x64 上的独立配套程序。它将原版 Notepad4 的主窗口对齐，在左侧显示文档标签。点击标签即可继续在原来的窗口编辑。保存、撤销和未保存提示仍由 Notepad4 处理。
 
-建议仓库名：`notepad4-sidebar`。
+## 使用
 
-建议 GitHub Description：
+1. 解压便携包，打开原版 Notepad4 和要编辑的文件，再运行 `Notepad4Sidebar.exe`。只有一个可识别的安装路径时会自动接管，有多个路径时在侧栏菜单中选择。也可以通过「选择 Notepad4…」指定程序。
+2. 单击标签切换。拖动侧栏顶部或活动编辑器的标题栏可以移动整组，活动编辑器完成移动或缩放后，其他编辑窗口会跟随对齐。侧栏菜单可调整宽度，范围为 140–360 DIP，默认 200 DIP。
+3. 在侧栏点「最大化」进入整组最大化。Notepad4 的原生最大化也可触发该布局。用侧栏的「还原」返回普通布局。
+4. 在侧栏点「最小化」可最小化整组。可以通过托盘「显示 / 恢复」或成员任务栏项恢复。在其他软件前台时，从托盘也可重新打开侧栏。
+5. 「关闭当前标签」会请求 Notepad4 正常关闭文档。右键某个标签可解除该窗口的管理。通过托盘或侧栏菜单选择「解除管理并退出」，编辑器及其文档会保持打开。
 
-> A lightweight Windows companion that groups Notepad4 windows with a vertical tab sidebar.
+默认配置保存在 `%LOCALAPPDATA%\Notepad4Sidebar\settings.ini`。在程序旁保存配置时加 `--portable`，配置目录为 `config`。可用 `--editor "D:\Tools\Notepad4\Notepad4.exe"` 指定编辑器路径。`--diagnostics` 在配置目录写入最多约 512 KiB 的窗口操作记录，记录不含文件标题和文档内容。
 
-设计版本：1.0，2026-11-26。当前交付物是开发需求与架构说明，尚未实现或测试应用程序。
+## 构建与验证
 
-## 要实现的效果
+在源码目录执行以下命令。需要 Visual Studio 2022 或对应 Build Tools 的「使用 C++ 的桌面开发」、Windows SDK 和 CMake 3.25+。脚本优先使用 VS 附带的 CMake。若 Windows PowerShell 5.1 要求签名，可直接使用下文的 CMake 命令。
 
-保留原版 Notepad4。每个文件仍在原来的窗口中编辑，Sidebar 自动把这些窗口对齐重叠，在左侧显示文件标签。单击标签，将对应窗口切到前台并继续编辑。
+```powershell
+pwsh -File scripts/build.ps1 -Configuration Release
+pwsh -File scripts/test.ps1 -Configuration Release -Interactive
+pwsh -File scripts/validate.ps1 -EditorPath 'D:\Tools\Notepad4\Notepad4.exe' -Performance -Record
+pwsh -File scripts/package.ps1
+```
 
-**整组最大化时必须保留左侧标签栏：左侧是 Sidebar，右侧 Notepad4 填满当前显示器工作区的剩余部分。** 需要接管 Notepad4 原生最大化动作，并提供明确的组最大化／还原按钮。
+纯逻辑测试可省略 `-Interactive`。Win32 集成和 Notepad4 验收请在交互桌面顺序运行。真实测试会驱动鼠标和键盘，请先退出已有 Sidebar，并留出本次验收所用的桌面。测试只操作 `build/validation/` 下的编辑器副本、测试文件和辅助窗口。`-Performance` 额外采样 20 个窗口空闲 60 秒的 CPU 和私有内存，`-Record` 保存最大化录屏。产物位于 `dist/`，便携包包含 Sidebar EXE、说明和验证报告。
 
-程序负责窗口排列、标签显示、切换、组最大化、组最小化和解除管理；文档内容、撤销、编码、保存及保存提示由 Notepad4 负责。
+单独运行 `validate.ps1 -EditorPath <原版 Notepad4.exe> -Geometry` 可验证拖动与跨屏布局，使用 `-SaveAs` 可验证另存为后的标签同步。侧栏沿用 Notepad4 的原生标题，其中显示的文件名、目录和修改标记随标题更新。
 
-## 已确定的实现选择
+不用脚本时可执行 `cmake --preset windows-x64`、`cmake --build --preset release`、`ctest --preset release`。同一配置预设也支持 `debug` 构建和测试预设。
 
-| 项目 | 决定 |
-| --- | --- |
-| 技术栈 | C++20、原生 Win32、CMake、MSVC；首版 Windows 11 x64 |
-| 与 Notepad4 的关系 | 外部窗口管理，不修改或分发 Notepad4 程序 |
-| 标签形式 | 左侧纵向列表，标题文字横向阅读；默认宽度 200 DIP |
-| 窗口结构 | 独立顶层窗口，不把 Notepad4 改成子窗口 |
-| 最大化 | 程序自己的“整组最大化”，不是全系统预留桌面空间 |
-| 可见性 | 使用 Notepad4 时显示侧栏；切换其他软件时隐藏侧栏自身 |
-| 首版分组 | 单组，覆盖当前桌面、已配置 Notepad4 安装路径的主窗口 |
-| 接管方式 | 窗口事件驱动，辅以低频校准扫描 |
-| 退出 | 解除管理，保留全部 Notepad4 窗口和未保存文档 |
+## 已知限制
 
-## 文档入口
+- 原生最大化接管后，Notepad4 的按钮仍可能显示「最大化」，过程可能短暂出现原生全宽布局。用侧栏「还原」退回普通布局。其他应用仍使用原有的 Windows 工作区。
+- 首版按一个安装路径管理一个组，保留每个 Notepad4 窗口的任务栏与 Alt+Tab 项。Snap、全屏、置顶和竞争布局工具可能使窗口跳过对齐或使组暂停。可在菜单中解除管理。
+- 模态对话框、无响应或权限较高的窗口可能暂时无法调整或恢复。退出时优先让文档保持可访问，后台窗口的原生最大化状态可能降级为原来普通尺寸。
+- 强制结束 Sidebar 后，可通过原有任务栏项访问编辑器。原位置的恢复由正常解除管理流程完成。
 
-- [完整需求](docs/REQUIREMENTS.md)：功能范围、默认行为、最大化边界。
-- [技术架构](docs/ARCHITECTURE.md)：模块、状态、坐标、事件及窗口操作流程。
-- [实施顺序](docs/IMPLEMENTATION_PLAN.md)：本地 Codex 的工作阶段和检查点。
-- [验收与测试](docs/TEST_PLAN.md)：自动化、真实 Notepad4 和人工场景。
-- [资料与设计依据](docs/SOURCES.md)：已核对的原始资料，以及仍需实测的假设。
-- [Codex 开始任务](CODEX_TASK.md)：可直接复制给本地 Codex。
-- [仓库开发约定](AGENTS.md)：保护文档和控制变更范围的开发要求。
+## 文档
 
-文档采用稳定的 `FR-xx`、`TC-xx` 编号。实现过程应逐项保留完成状态和真实验证记录。
-
-## 在本地开始
-
-1. 创建 `notepad4-sidebar` 仓库，把本包内容放进仓库根目录。
-2. 用本地 Codex 打开该仓库，发送 [CODEX_TASK.md](CODEX_TASK.md) 中的任务。
-3. 开始前由 Codex 检查 Windows、VS C++ 工具链、Windows SDK 和 CMake；缺什么就明确列出。
-4. 按阶段实现并测试，首先验证“外部切换”和“最大化留左侧空间”两个关键机制。
-
-应用实现后，应补充真实的构建、运行和发布命令。本包中描述的构建预设、测试后端和目录是实施约定，不代表相应代码已经存在。
-
-## 首版的明确边界
-
-保留多个 Notepad4 窗口及其原有资源开销。任务栏、Alt+Tab 仍可显示这些窗口。首版不实现标签组、多工作区、文档会话恢复、其他编辑器支持，也不复制 Notepad4 的文本编辑功能。
-
-原生最大化接管可能有一次短暂布局跳动；接管后原生按钮可能仍显示“最大化”。还原操作由侧栏提供，不能以修改全系统工作区来解决这个问题。
+- [功能需求](docs/REQUIREMENTS.md)与[技术架构](docs/ARCHITECTURE.md)
+- [实施计划](docs/IMPLEMENTATION_PLAN.md)、[验收计划](docs/TEST_PLAN.md)与[本地验证报告](docs/VALIDATION.md)
+- [后续待办](docs/TODO.md)与[资料来源](docs/SOURCES.md)

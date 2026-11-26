@@ -1,0 +1,785 @@
+#include "win32_backend.h"
+#include "clip.h"
+
+#include <commctrl.h>
+#include <dwmapi.h>
+#include <oleacc.h>
+#include <psapi.h>
+#include <windowsx.h>
+
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <ranges>
+#include <stdexcept>
+#include <vector>
+
+namespace fs = std::filesystem;
+using namespace sidebar;
+
+namespace {
+constexpr auto sideClass = L"Notepad4Sidebar.Window";
+constexpr int maxButton = 101, minButton = 102, listControl = 104, closeButton = 105;
+
+void require(bool result, const char* scenario) {
+    if (!result) throw std::runtime_error(scenario);
+}
+
+template<class Predicate> bool until(Predicate check, DWORD timeout = 2200) {
+    const auto end = GetTickCount64() + timeout;
+    do {
+        if (check()) return true;
+        Sleep(10);
+    } while (GetTickCount64() < end);
+    return false;
+}
+
+void passed(const char* scenario) { std::cout << "PASS " << scenario << std::endl; }
+
+std::string utf8(std::wstring_view s) {
+    if (s.empty()) return {};
+    const auto bytes = WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0, nullptr, nullptr);
+    std::string text(static_cast<std::size_t>(bytes), '\0');
+    WideCharToMultiByte(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), text.data(), bytes, nullptr, nullptr);
+    return text;
+}
+
+struct Process {
+    HANDLE handle{};
+    DWORD id{};
+    bool editor{};
+};
+
+class Fixtures {
+public:
+    ~Fixtures() {
+        for (const auto& child : children_ | std::views::reverse) {
+            if (WaitForSingleObject(child.handle, 0) == WAIT_TIMEOUT) {
+                EnumWindows([](HWND window, LPARAM context) -> BOOL {
+                    const auto& process = *reinterpret_cast<const Process*>(context);
+                    DWORD id{};
+                    GetWindowThreadProcessId(window, &id);
+                    if (id == process.id && !GetWindow(window, GW_OWNER)) PostMessageW(window, WM_CLOSE, 0, 0);
+                    return TRUE;
+                }, reinterpret_cast<LPARAM>(&child));
+                // Only fixtures may need cleanup. In particular, never terminate Notepad4.
+                if (!child.editor && WaitForSingleObject(child.handle, 1400) == WAIT_TIMEOUT)
+                    TerminateProcess(child.handle, 1);
+            }
+            CloseHandle(child.handle);
+        }
+    }
+
+    Process start(const fs::path& image, const std::wstring& args, bool editor = false) {
+        std::wstring cmd = L"\"" + image.native() + L"\" " + args;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION info{};
+        require(CreateProcessW(image.c_str(), cmd.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                               image.parent_path().c_str(), &startup, &info) != FALSE, "launch dedicated process");
+        CloseHandle(info.hThread);
+        children_.push_back({info.hProcess, info.dwProcessId, editor});
+        return children_.back();
+    }
+
+    HANDLE process(DWORD id) const {
+        const auto found = std::ranges::find(children_, id, &Process::id);
+        return found == children_.end() ? nullptr : found->handle;
+    }
+
+private:
+    std::vector<Process> children_;
+};
+
+fs::path stage(const fs::path& source, const fs::path& folder, const wchar_t* file) {
+    fs::create_directories(folder);
+    const auto target = folder / file;
+    fs::copy_file(source, target);
+    return target;
+}
+
+std::wstring quote(const fs::path& path) { return L"\"" + path.native() + L"\""; }
+
+fs::path document(const fs::path& directory, const wchar_t* name, std::string_view initial) {
+    fs::create_directories(directory);
+    const auto path = directory / name;
+    std::ofstream file(path, std::ios::binary);
+    file << initial;
+    require(static_cast<bool>(file), "write dedicated fixture document");
+    return path;
+}
+
+bool fileContains(const fs::path& path, std::string_view text) {
+    std::ifstream file(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(file), {}).find(text) != std::string::npos;
+}
+
+Snapshot awaitEditor(const Win32Backend& backend, const fs::path& path, DWORD pid) {
+    Snapshot window;
+    require(until([&] {
+        for (const auto& item : backend.discover(path.native()).windows) {
+            if (item.id.pid == pid && backend.title(item.id).find(L" - Notepad4") != std::wstring::npos) {
+                window = item;
+                return true;
+            }
+        }
+        return false;
+    }, 4500), "find test Notepad4 window by process, image and class");
+    return window;
+}
+
+HWND awaitWindow(const wchar_t* cls, DWORD expected) {
+    HWND window{};
+    require(until([&] {
+        window = FindWindowW(cls, nullptr);
+        DWORD pid{};
+        GetWindowThreadProcessId(window, &pid);
+        return expected == pid;
+    }), "find dedicated sidebar/test host");
+    return window;
+}
+
+Rect frame(HWND window) {
+    RECT result{};
+    if (FAILED(DwmGetWindowAttribute(window, DWMWA_EXTENDED_FRAME_BOUNDS, &result, sizeof(result))))
+        GetWindowRect(window, &result);
+    return fromWin(result);
+}
+
+POINT center(Rect r) { return {r.left + r.width() / 2, r.top + r.height() / 2}; }
+
+void showRect(const char* label, Rect r) {
+    std::cout << label << ' ' << r.left << ',' << r.top << ',' << r.right << ',' << r.bottom << std::endl;
+}
+
+bool movePointer(POINT point) {
+    INPUT move{};
+    move.type = INPUT_MOUSE;
+    move.mi.dx = MulDiv(point.x - GetSystemMetrics(SM_XVIRTUALSCREEN), 65535, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
+    move.mi.dy = MulDiv(point.y - GetSystemMetrics(SM_YVIRTUALSCREEN), 65535, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
+    move.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+    return SendInput(1, &move, sizeof(move)) == 1 && until([&] {
+        POINT cursor{};
+        return GetCursorPos(&cursor) &&
+               std::abs(cursor.x - point.x) < 3 && std::abs(cursor.y - point.y) < 3;
+    }, 250);
+}
+
+bool mouseButton(DWORD flag) {
+    INPUT buttonInput{};
+    buttonInput.type = INPUT_MOUSE;
+    buttonInput.mi.dwFlags = flag;
+    return SendInput(1, &buttonInput, sizeof(buttonInput)) == 1;
+}
+
+bool click(HWND target, POINT point, unsigned count = 1) {
+    if (!IsWindowVisible(target) || WindowFromPoint(point) != target || !movePointer(point)) return false;
+    POINT cursor{};
+    if (!GetCursorPos(&cursor) || WindowFromPoint(cursor) != target) return false;
+    for (unsigned i = 0; i < 2 * count; ++i) {
+        if (!mouseButton(i % 2 ? MOUSEEVENTF_LEFTUP : MOUSEEVENTF_LEFTDOWN)) return false;
+        Sleep(18);
+    }
+    return true;
+}
+
+bool drag(HWND target, POINT start, POINT end) {
+    if (GetAncestor(WindowFromPoint(start), GA_ROOT) != target || !movePointer(start) ||
+        !mouseButton(MOUSEEVENTF_LEFTDOWN)) return false;
+    Sleep(60);
+    for (int i = 1; i <= 8; ++i) {
+        movePointer({start.x + (end.x - start.x) * i / 8, start.y + (end.y - start.y) * i / 8});
+        Sleep(30);
+    }
+    const bool reached = movePointer(end);
+    return mouseButton(MOUSEEVENTF_LEFTUP) && reached;
+}
+
+bool button(HWND sidebar, int id) {
+    const auto hwnd = GetDlgItem(sidebar, id);
+    RECT rect{};
+    if (!hwnd || !until([&] {
+        return IsWindowEnabled(hwnd) && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &rect) &&
+               WindowFromPoint(center(fromWin(rect))) == hwnd;
+    }, 650)) {
+        wchar_t hit[128]{}, foreground[128]{};
+        GetClassNameW(WindowFromPoint(center(fromWin(rect))), hit, static_cast<int>(std::size(hit)));
+        GetClassNameW(GetForegroundWindow(), foreground, static_cast<int>(std::size(foreground)));
+        std::wcerr << L"Button " << id << L" blocked, hit=" << hit << L" foreground=" << foreground << L"\n";
+        return false;
+    }
+    return click(hwnd, center(fromWin(rect)));
+}
+
+LRESULT listQuery(HWND list, UINT message, WPARAM index = 0, LPARAM value = 0) {
+    DWORD_PTR result{};
+    require(SendMessageTimeoutW(list, message, index, value, SMTO_ABORTIFHUNG | SMTO_BLOCK, 300, &result) != 0,
+            "sidebar list responds");
+    return static_cast<LRESULT>(result);
+}
+
+struct Row { LONG index; std::wstring title; POINT point; };
+
+std::vector<Row> rows(HWND list) {
+    IAccessible* control{};
+    if (FAILED(AccessibleObjectFromWindow(list, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible,
+                                          reinterpret_cast<void**>(&control)))) return {};
+    std::vector<Row> result;
+    LONG count{};
+    if (SUCCEEDED(control->get_accChildCount(&count))) {
+        for (LONG i = 1; i <= count; ++i) {
+            VARIANT child{};
+            child.vt = VT_I4;
+            child.lVal = i;
+            BSTR name{};
+            LONG x{}, y{}, w{}, h{};
+            if (SUCCEEDED(control->get_accName(child, &name)) && name &&
+                SUCCEEDED(control->accLocation(&x, &y, &w, &h, child))) {
+                result.push_back({i - 1, name, {x + w / 2, y + h / 2}});
+            }
+            SysFreeString(name);
+        }
+    }
+    control->Release();
+    return result;
+}
+
+Row findRow(HWND list, std::wstring_view prefix) {
+    for (const auto& row : rows(list)) if (row.title.find(prefix) != std::wstring::npos) return row;
+    throw std::runtime_error("find document row by accessible name");
+}
+
+bool key(HWND expected, WORD vk, WORD modifier = 0) {
+    if (GetForegroundWindow() != expected) return false;
+    INPUT input[4]{};
+    UINT count = 0;
+    const auto append = [&](WORD code, bool up) {
+        auto& event = input[count++];
+        event.type = INPUT_KEYBOARD;
+        event.ki.wVk = code;
+        event.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+    };
+    if (modifier) append(modifier, false);
+    append(vk, false);
+    append(vk, true);
+    if (modifier) append(modifier, true);
+    return SendInput(count, input, sizeof(INPUT)) == count;
+}
+
+bool editorFocused(const WindowId& id) {
+    GUITHREADINFO state{};
+    state.cbSize = sizeof(state);
+    wchar_t cls[64]{};
+    return GetForegroundWindow() == id.hwnd && GetGUIThreadInfo(id.thread, &state) &&
+           GetAncestor(state.hwndFocus, GA_ROOT) == id.hwnd &&
+           GetClassNameW(state.hwndFocus, cls, static_cast<int>(std::size(cls))) && std::wstring_view(cls) == L"Scintilla";
+}
+
+bool injectText(std::wstring_view text) {
+    std::vector<INPUT> events;
+    for (const wchar_t c : text) {
+        for (const auto flags : {KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP}) {
+            INPUT event{};
+            event.type = INPUT_KEYBOARD;
+            event.ki.wScan = c;
+            event.ki.dwFlags = flags;
+            events.push_back(event);
+        }
+    }
+    return SendInput(static_cast<UINT>(events.size()), events.data(), sizeof(INPUT)) == events.size();
+}
+
+bool type(const WindowId& id, std::wstring_view text) {
+    return editorFocused(id) && injectText(text);
+}
+
+bool filenameEditFocused(HWND dialog) {
+    GUITHREADINFO info{};
+    info.cbSize = sizeof(info);
+    wchar_t cls[32]{};
+    return GetForegroundWindow() == dialog && GetGUIThreadInfo(GetWindowThreadProcessId(dialog, nullptr), &info) &&
+           GetAncestor(info.hwndFocus, GA_ROOT) == dialog &&
+           GetClassNameW(info.hwndFocus, cls, static_cast<int>(std::size(cls))) && std::wstring_view(cls) == L"Edit";
+}
+
+POINT captionPoint(HWND window, LRESULT hit) {
+    RECT r{};
+    GetWindowRect(window, &r);
+    const auto dpi = GetDpiForWindow(window);
+    RECT buttons{};
+    require(SUCCEEDED(DwmGetWindowAttribute(window, DWMWA_CAPTION_BUTTON_BOUNDS, &buttons, sizeof(buttons))) &&
+            buttons.right > buttons.left && buttons.bottom > buttons.top, "read DWM caption button area");
+    const LONG y = r.top + (buttons.top + buttons.bottom) / 2;
+    if (hit == HTMAXBUTTON) return {r.left + (buttons.left + buttons.right) / 2, y};
+    return {r.left + pixels(100, dpi), y};
+}
+
+std::uint64_t processTime(HANDLE process) {
+    FILETIME created{}, exited{}, kernel{}, user{};
+    require(GetProcessTimes(process, &created, &exited, &kernel, &user) != FALSE, "process CPU time");
+    const auto stamp = [](FILETIME t) { return (static_cast<std::uint64_t>(t.dwHighDateTime) << 32) | t.dwLowDateTime; };
+    return stamp(kernel) + stamp(user);
+}
+
+std::size_t privateBytes(HANDLE process) {
+    PROCESS_MEMORY_COUNTERS_EX data{};
+    require(GetProcessMemoryInfo(process, reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&data), sizeof(data)) != FALSE,
+            "process private memory");
+    return data.PrivateUsage;
+}
+
+void summarize(const char* label, std::vector<std::uint64_t> ms) {
+    std::ranges::sort(ms);
+    const auto rank = [&](std::size_t pct) { return ms[(ms.size() * pct + 99) / 100 - 1]; };
+    std::cout << label << " n=" << ms.size() << " P50=" << rank(50) << "ms P95=" << rank(95)
+              << "ms max=" << ms.back() << "ms" << std::endl;
+}
+
+int run(const fs::path& exe, const fs::path& source, const fs::path& host, const fs::path& runDir,
+        bool performance, bool record, bool geometry, bool saveAs) {
+    require(!FindWindowW(sideClass, nullptr), "close any pre-existing Sidebar before validating");
+    const auto editor = stage(source, runDir / L"editor", L"Notepad4.exe");
+    const auto otherEditor = stage(source, runDir / L"other-editor", L"Notepad4.exe");
+    const auto sidebar = stage(exe, runDir / L"sidebar", L"Notepad4Sidebar.exe");
+    Fixtures fixtures;
+    Win32Backend backend;
+    const auto aFile = document(runDir / L"docs", L"sidebar-alpha.txt", "alpha\r\n");
+    const auto bFile = document(runDir / L"docs", L"sidebar-beta.txt", "beta\r\n");
+    const auto outside = awaitEditor(backend, otherEditor, fixtures.start(otherEditor, L"/n", true).id);
+    const auto a = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(aFile), true).id);
+    const auto b = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(bFile), true).id);
+    require(backend.title(a.id).find(L"sidebar-alpha.txt") != std::wstring::npos &&
+            backend.title(b.id).find(L"sidebar-beta.txt") != std::wstring::npos, "open exact fixture documents");
+    require(backend.move(a.id, {320, 210, 1120, 790}) && backend.move(b.id, {410, 240, 1260, 840}) && until([&] {
+        return sameFrame(frame(a.id.hwnd), {320, 210, 1120, 790}) && sameFrame(frame(b.id.hwnd), {410, 240, 1260, 840});
+    }), "set distinct pre-management positions");
+    const Rect originalA = frame(a.id.hwnd), originalB = frame(b.id.hwnd), originalOutside = frame(outside.id.hwnd);
+    const auto monitor = monitorOf(b.id.hwnd);
+    std::cout << "DPI " << monitor.dpi << " monitors " << GetSystemMetrics(SM_CMONITORS) << std::endl;
+    showRect("screen", monitor.screen);
+    showRect("work", monitor.work);
+    SetForegroundWindow(b.id.hwnd);
+    if (GetForegroundWindow() != b.id.hwnd) click(b.id.hwnd, captionPoint(b.id.hwnd, HTCAPTION));
+    if (!until([&] { return GetForegroundWindow() == b.id.hwnd; }, 650)) {
+        std::cout << "Bring this run's sidebar-beta.txt fixture to the foreground." << std::endl;
+        require(until([&] { return GetForegroundWindow() == b.id.hwnd; }, 20000), "fixture editor starts in foreground");
+    }
+    const auto app = fixtures.start(sidebar, L"--portable --diagnostics --editor " + quote(editor));
+    const HWND panel = awaitWindow(sideClass, app.id);
+    HWND list{};
+    const bool ready = until([&] {
+        list = GetDlgItem(panel, listControl);
+        return list && listQuery(list, LVM_GETITEMCOUNT) == 2 && sameFrame(frame(a.id.hwnd), frame(b.id.hwnd));
+    });
+    if (!ready) {
+        std::cout << "sidebar rows=" << (list ? listQuery(list, LVM_GETITEMCOUNT) : -1)
+                  << " expected image windows=" << backend.discover(editor.native()).windows.size()
+                  << " visible=" << IsWindowVisible(panel) << std::endl;
+        showRect("alpha", frame(a.id.hwnd));
+        showRect("beta", frame(b.id.hwnd));
+    }
+    require(ready, "registered selected edition and aligned both existing windows");
+    require(frame(outside.id.hwnd) == originalOutside, "second editor installation was left untouched");
+    passed("TC-01 existing windows, exact executable path, background-window alignment");
+
+    require(until([&] { return IsWindowVisible(panel) != FALSE; }), "sidebar visible with editor foreground");
+    const auto clickTab = [&](std::wstring_view name, const WindowId& target) {
+        const auto row = findRow(list, name);
+        const auto start = GetTickCount64();
+        require(click(list, row.point), "click unobscured native sidebar row");
+        require(until([&] { return editorFocused(target) && listQuery(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), LVNI_SELECTED) == row.index; }, 900),
+                "clicked row reaches real editor focus and selection");
+        return GetTickCount64() - start;
+    };
+
+    if (saveAs) {
+        const auto rebar = FindWindowExW(b.id.hwnd, nullptr, REBARCLASSNAMEW, nullptr);
+        const auto toolbar = rebar ? FindWindowExW(rebar, nullptr, TOOLBARCLASSNAMEW, nullptr) : nullptr;
+        require(toolbar != nullptr, "find Notepad4 toolbar");
+        const auto saveTo = [&](const fs::path& file, const char* name) {
+            fs::create_directories(file.parent_path());
+            const auto before = backend.title(b.id);
+            const auto toolbarButtons = rows(toolbar);
+            const auto save = std::ranges::find_if(toolbarButtons, [](const Row& row) {
+                return row.title.find(L"另存为") != std::wstring::npos || row.title.find(L"Save As") != std::wstring::npos;
+            });
+            require(save != toolbarButtons.end() && click(toolbar, save->point), "click native Save As toolbar button");
+            HWND dialog{};
+            require(until([&] { dialog = backend.popup(b.id); return dialog && filenameEditFocused(dialog); }),
+                    "native Save As owns the editor and has an active filename edit field");
+            require(listQuery(list, LVM_GETITEMCOUNT) == 2, "Save As dialog does not add a tab");
+            require(key(dialog, 'A', VK_CONTROL) && filenameEditFocused(dialog) && injectText(file.native()),
+                    "type the dedicated output path into the owned Save As dialog");
+            const auto confirm = GetTickCount64();
+            require(key(dialog, VK_RETURN), "confirm the isolated test Save As");
+            std::wstring after;
+            std::uint64_t changed = 0;
+            require(until([&] {
+                after = backend.title(b.id);
+                if (!changed && after != before) changed = GetTickCount64();
+                if (IsWindow(dialog) || after == before || !fileContains(file, "beta") ||
+                    listQuery(list, LVM_GETITEMCOUNT) != 2) return false;
+                const auto visible = rows(list);
+                return std::ranges::find(visible, after, &Row::title) != visible.end() &&
+                       std::ranges::find(visible, before, &Row::title) == visible.end();
+            }, 3500), "file is saved, native title and same sidebar row update, old title disappears");
+            require(backend.matches(b.id), "Save As keeps the same editor identity");
+            const auto confirmed = GetTickCount64();
+            std::cout << "TC-02 " << name << " confirm_to_tab_ms=" << confirmed - confirm
+                      << " native_title_to_tab_ms=" << confirmed - changed << std::endl;
+            return after;
+        };
+        require(until([&] { return editorFocused(b.id); }), "test editor is ready to open Save As");
+        const auto renamed = bFile.parent_path() / L"renamed-document.txt";
+        const auto afterRename = saveTo(renamed, "same directory, renamed file");
+        require(afterRename.find(renamed.filename().native()) != std::wstring::npos, "renamed filename appears in title");
+        clickTab(renamed.filename().native(), b.id);
+        const auto moved = runDir / L"另存为路径" / renamed.filename();
+        const auto afterMove = saveTo(moved, "same filename, another directory");
+        require(afterMove.find(moved.parent_path().filename().native()) != std::wstring::npos,
+                "new directory from native caption appears in the updated tab");
+        clickTab(afterMove, b.id);
+        require(fileContains(bFile, "beta") && fileContains(renamed, "beta"), "earlier test files are preserved");
+        passed("TC-02/12 native Save As rename and folder change retain one synchronized, clickable tab");
+        return 0;
+    }
+
+    if (geometry) {
+        const auto sidebarGrip = [&] {
+            auto r = frame(panel);
+            return POINT{r.left + r.width() / 2, r.top + pixels(12, GetDpiForWindow(panel))};
+        };
+        const auto alignedEditors = [&](Rect expected) {
+            return sameFrame(frame(a.id.hwnd), expected) && sameFrame(frame(b.id.hwnd), expected);
+        };
+        const auto editor0 = frame(b.id.hwnd);
+        auto start = sidebarGrip();
+        require(drag(panel, start, {start.x + 120, start.y + 85}) && until([&] {
+            const auto editor = frame(b.id.hwnd);
+            const auto side = frame(panel);
+            return editor.left > editor0.left + 60 && editor.top > editor0.top + 40 && alignedEditors(editor) &&
+                   std::abs(side.right - editor.left) <= 3 && std::abs(side.top - editor.top) <= 3;
+        }), "dragging the sidebar moves both editors");
+        passed("TC-05 real sidebar drag moves the group");
+        clickTab(L"sidebar-beta", b.id);
+        const auto editor1 = frame(b.id.hwnd);
+        start = captionPoint(b.id.hwnd, HTCAPTION);
+        require(drag(b.id.hwnd, start, {start.x + 70, start.y + 110}) && until([&] {
+            const auto editor = frame(b.id.hwnd);
+            const auto side = frame(panel);
+            return editor.left > editor1.left + 35 && editor.top > editor1.top + 50 && alignedEditors(editor) &&
+                   std::abs(side.right - editor.left) <= 3 && std::abs(side.top - editor.top) <= 3;
+        }), "dragging the active editor moves sidebar and other member");
+        passed("TC-05 real active editor drag moves the group");
+
+        const auto editor2 = frame(b.id.hwnd);
+        RECT sizingFrame{};
+        GetWindowRect(b.id.hwnd, &sizingFrame);
+        const int grip = pixels(4, GetDpiForWindow(b.id.hwnd));
+        start = {sizingFrame.right - grip, sizingFrame.bottom - grip};
+        const auto resizedGroup = [&] {
+            const auto editor = frame(b.id.hwnd);
+            return editor.width() > editor2.width() + 60 && editor.height() > editor2.height() + 40 &&
+                   alignedEditors(editor) && std::abs(frame(panel).bottom - editor.bottom) <= 3;
+        };
+        bool resized = drag(b.id.hwnd, start, {start.x + 130, start.y + 95}) && until(resizedGroup, 1100);
+        if (!resized && GetForegroundWindow() == b.id.hwnd) {
+            // The native Size command enters the same resize loop even if the cursor
+            // cannot target the invisible adjustment border using WindowFromPoint.
+            PostMessageW(b.id.hwnd, WM_SYSCOMMAND, SC_SIZE + WMSZ_BOTTOMRIGHT, 0);
+            if (until([&] {
+                GUITHREADINFO gui{};
+                gui.cbSize = sizeof(gui);
+                return GetGUIThreadInfo(b.id.thread, &gui) && (gui.flags & GUI_INMOVESIZE);
+            }, 650)) {
+                for (int i = 0; i < 18; ++i) {
+                    key(b.id.hwnd, VK_RIGHT);
+                    key(b.id.hwnd, VK_DOWN);
+                }
+                key(b.id.hwnd, VK_RETURN);
+                resized = until(resizedGroup, 1100);
+            }
+        }
+        if (resized) passed("TC-05 real active editor resize resizes the group");
+        else std::cout << "FAIL TC-05 drive the native resize border" << std::endl;
+
+        std::vector<Monitor> monitors;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR, HDC, RECT* bounds, LPARAM context) -> BOOL {
+            auto& screenOptions = *reinterpret_cast<std::vector<Monitor>*>(context);
+            screenOptions.push_back(monitorAt(fromWin(*bounds)));
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&monitors));
+        const auto second = std::ranges::find_if(monitors, [&](const Monitor& candidate) { return candidate.handle != monitor.handle; });
+        if (second == monitors.end()) {
+            std::cout << "SKIP TC-14 second monitor unavailable" << std::endl;
+            return resized ? 0 : 1;
+        }
+        showRect("secondary screen", second->screen);
+        showRect("secondary work", second->work);
+        std::cout << "secondary DPI " << second->dpi << std::endl;
+        start = sidebarGrip();
+        const bool carried = drag(panel, start, {second->work.left + pixels(260, second->dpi), second->work.top + pixels(180, second->dpi)}) &&
+                until([&] { return monitorOf(panel).handle == second->handle && monitorOf(a.id.hwnd).handle == second->handle &&
+                                   monitorOf(b.id.hwnd).handle == second->handle; });
+        if (!carried) {
+            showRect("dragged sidebar", frame(panel));
+            showRect("dragged editor", frame(b.id.hwnd));
+        }
+        require(carried, "drag group to other monitor");
+        const int secondarySeam = second->work.left + pixels(200, second->dpi);
+        const Rect secondaryBar{second->work.left, second->work.top, secondarySeam, second->work.bottom};
+        const Rect secondaryEditor{secondarySeam, second->work.top, second->work.right, second->work.bottom};
+        require(button(panel, maxButton) && until([&] { return sameFrame(frame(panel), secondaryBar) && alignedEditors(secondaryEditor); }),
+                "secondary group fill uses its own work area and physical width");
+        showRect("secondary sidebar", frame(panel));
+        showRect("secondary editor", frame(b.id.hwnd));
+        passed("TC-14 actual cross-monitor drag and full work-area layout on the secondary screen");
+        return resized ? 0 : 1;
+    }
+
+    const Rect normal = frame(b.id.hwnd);
+    const Rect normalSidebar = frame(panel);
+    const int seam = monitor.work.left + pixels(200, monitor.dpi);
+    const Rect filledSidebar{monitor.work.left, monitor.work.top, seam, monitor.work.bottom};
+    const Rect filledEditor{seam, monitor.work.top, monitor.work.right, monitor.work.bottom};
+    const auto aligned = [&](Rect side, Rect edit) {
+        return sameFrame(frame(panel), side) && !IsZoomed(a.id.hwnd) && !IsZoomed(b.id.hwnd) &&
+               sameFrame(frame(a.id.hwnd), edit) && sameFrame(frame(b.id.hwnd), edit);
+    };
+    const auto restore = [&] {
+        require(button(panel, maxButton) && until([&] { return aligned(normalSidebar, normal); }), "restore exact floating geometry");
+    };
+    std::vector<std::uint64_t> nativeTimes;
+    for (int i = 0; i < 20; ++i) {
+        require(button(panel, maxButton) && until([&] { return aligned(filledSidebar, filledEditor); }, 1000),
+                "sidebar maximize reaches both visible panes");
+        restore();
+    }
+    passed("TC-06 20 sidebar maximize/restore cycles");
+    for (int i = 0; i < 20; ++i) {
+        // Keep distinct button clicks outside Windows' native double-click interval.
+        if (i) Sleep(GetDoubleClickTime() + 40);
+        clickTab(L"sidebar-beta", b.id);
+        const auto hit = captionPoint(b.id.hwnd, HTMAXBUTTON);
+        const auto start = GetTickCount64();
+        const bool settled = click(b.id.hwnd, hit) && until([&] { return aligned(filledSidebar, filledEditor); }, 1000);
+        if (!settled) {
+            std::cout << "native click " << hit.x << ',' << hit.y << " iteration=" << i
+                      << " editor_alive=" << IsWindow(b.id.hwnd) << " zoomed=" << IsZoomed(b.id.hwnd) << std::endl;
+            showRect("native editor", frame(b.id.hwnd));
+            showRect("native sidebar", frame(panel));
+        }
+        require(settled, "native caption maximize reaches both visible panes");
+        nativeTimes.push_back(GetTickCount64() - start);
+        if (!i) {
+            showRect("actual sidebar", frame(panel));
+            showRect("actual editor", frame(b.id.hwnd));
+        }
+        restore();
+    }
+    summarize("TC-07 native caption settle", nativeTimes);
+    passed("TC-07/09 20 native caption cycles with sidebar restore");
+
+    clickTab(L"sidebar-beta", b.id);
+    require(click(b.id.hwnd, captionPoint(b.id.hwnd, HTCAPTION), 2) &&
+            until([&] { return aligned(filledSidebar, filledEditor); }, 1000), "double-click native title bar");
+    restore();
+    clickTab(L"sidebar-beta", b.id);
+    PostMessageW(b.id.hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0);
+    require(until([&] { return aligned(filledSidebar, filledEditor); }, 1000), "native system maximize command");
+    passed("TC-08 real caption double-click and native SC_MAXIMIZE");
+
+    if (record) {
+        const auto screenFixture = fixtures.start(host, L"Sidebar Capture Backdrop");
+        const auto backdrop = awaitWindow(L"SidebarFixture", screenFixture.id);
+        ShowWindowAsync(backdrop, SW_MAXIMIZE);
+        SetForegroundWindow(backdrop);
+        require(until([&] { return GetForegroundWindow() == backdrop && !IsWindowVisible(panel) &&
+                                   sameFrame(frame(backdrop), monitor.work); }), "isolated recording backdrop covers work area");
+        {
+            TestClip clip(runDir / L"maximize.avi", monitor.work, backdrop, {screenFixture.id, a.id.pid, b.id.pid, app.id});
+            require(clip.sample(450), "record full work area in separate test application");
+            DWORD_PTR allowed{};
+            SendMessageTimeoutW(backdrop, WM_APP + 13, GetCurrentProcessId(), 0, SMTO_ABORTIFHUNG, 200, &allowed);
+            SetForegroundWindow(b.id.hwnd);
+            require(until([&] { return GetForegroundWindow() == b.id.hwnd && IsWindowVisible(panel); }), "foreground returns to editor for recording");
+            restore();
+            require(clip.sample(350), "record floating group layout");
+            require(button(panel, maxButton) && clip.sample(500) && aligned(filledSidebar, filledEditor), "record sidebar maximize");
+            require(button(panel, maxButton) && clip.sample(450) && aligned(normalSidebar, normal), "record sidebar restore");
+            clickTab(L"sidebar-beta", b.id);
+            require(click(b.id.hwnd, captionPoint(b.id.hwnd, HTMAXBUTTON)) && clip.sample(550) &&
+                    aligned(filledSidebar, filledEditor), "record native maximize");
+            restore();
+            require(clip.sample(350), "record restored group");
+            clickTab(L"sidebar-beta", b.id);
+            require(click(b.id.hwnd, captionPoint(b.id.hwnd, HTCAPTION), 2) && clip.sample(550) &&
+                    aligned(filledSidebar, filledEditor), "record native caption double-click");
+            SetForegroundWindow(backdrop);
+            require(until([&] { return GetForegroundWindow() == backdrop && !IsWindowVisible(panel); }) &&
+                    clip.sample(450), "record return to unrelated full-width window");
+        }
+        PostMessageW(backdrop, WM_CLOSE, 0, 0);
+        require(until([&] { return !IsWindow(backdrop) && IsWindowVisible(panel); }), "recording fixture closes");
+        passed("maximize.avi includes sidebar and native maximize, restore, double-click and unrelated work area");
+    }
+
+    clickTab(L"sidebar-alpha", a.id);
+    require(key(a.id.hwnd, VK_END, VK_CONTROL) && type(a.id, L"undo-alpha"), "type into active Scintilla without a second click");
+    clickTab(L"sidebar-beta", b.id);
+    require(key(b.id.hwnd, VK_END, VK_CONTROL) && type(b.id, L"keep-beta") && key(b.id.hwnd, 'S', VK_CONTROL) &&
+            until([&] { return fileContains(bFile, "keep-beta"); }), "save input in independent second editor");
+    std::vector<std::uint64_t> switchTimes;
+    for (int i = 0; i < 100; ++i)
+        switchTimes.push_back(i % 2 ? clickTab(L"sidebar-beta", b.id) : clickTab(L"sidebar-alpha", a.id));
+    summarize("TC-03/25 click to actual Scintilla focus and active row", switchTimes);
+    clickTab(L"sidebar-alpha", a.id);
+    require(key(a.id.hwnd, 'Z', VK_CONTROL) && key(a.id.hwnd, 'S', VK_CONTROL) &&
+            until([&] { return backend.title(a.id).find(L'*') == std::wstring::npos; }) &&
+            !fileContains(aFile, "undo-alpha") && fileContains(bFile, "keep-beta"), "undo remains local to active editor");
+    passed("TC-03 input, save, separate undo and 100 real row clicks");
+
+    require(button(panel, minButton) && until([&] { return IsIconic(a.id.hwnd) && IsIconic(b.id.hwnd) && !IsWindowVisible(panel); }),
+            "group minimize hides sidebar and minimizes both editors");
+    Sleep(4300);
+    require(IsIconic(a.id.hwnd) && IsIconic(b.id.hwnd), "calibration does not restore group");
+    PostMessageW(b.id.hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+    require(until([&] { return IsWindowVisible(panel) && aligned(filledSidebar, filledEditor); }), "native member restore reopens group in fill mode");
+    passed("TC-10 sidebar minimize, no background restore, native member restore");
+
+    const auto other = fixtures.start(host, L"Sidebar Full Work Area Fixture");
+    const HWND unrelated = awaitWindow(L"SidebarFixture", other.id);
+    ShowWindowAsync(unrelated, SW_MAXIMIZE);
+    SetForegroundWindow(unrelated);
+    require(until([&] { return GetForegroundWindow() == unrelated && !IsWindowVisible(panel) &&
+                               sameFrame(frame(unrelated), monitor.work); }), "unrelated window gets full work area and hides sidebar");
+    require(monitorOf(unrelated).work == monitor.work, "system work area unchanged");
+    PostMessageW(unrelated, WM_CLOSE, 0, 0);
+    require(until([&] { return !IsWindow(unrelated) && IsWindowVisible(panel); }), "sidebar returns to foreground group");
+    passed("TC-11/22 another Win32 application hides sidebar and uses entire unchanged work area");
+
+    clickTab(L"sidebar-beta", b.id);
+    require(key(b.id.hwnd, VK_END, VK_CONTROL) && type(b.id, L"discard-beta") && button(panel, closeButton),
+            "close dirty editor with sidebar button");
+    HWND dialog{};
+    require(until([&] { dialog = backend.popup(b.id); return dialog && !IsWindowEnabled(b.id.hwnd); }), "native save confirmation present");
+    require(listQuery(list, LVM_GETITEMCOUNT) == 2 && GetForegroundWindow() == dialog, "dialog is not a tab and keeps foreground");
+    require(key(dialog, VK_ESCAPE) && until([&] { return !IsWindow(dialog) && IsWindowEnabled(b.id.hwnd); }) &&
+            listQuery(list, LVM_GETITEMCOUNT) == 2, "cancel keeps editor and tab");
+    Sleep(1050);
+    require(button(panel, closeButton) && until([&] { dialog = backend.popup(b.id); return dialog != nullptr; }), "reopen native save dialog once");
+    const auto discard = GetDlgItem(dialog, IDNO);
+    RECT discardRect{};
+    require(discard && GetWindowRect(discard, &discardRect) && click(discard, center(fromWin(discardRect))) &&
+            until([&] { return !IsWindow(b.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 1; }) &&
+            !fileContains(bFile, "discard-beta"), "native discard closes only the intended fixture");
+    passed("TC-04/12 native cancel retains tab, native discard removes it after destruction");
+
+    constexpr auto unicodeTitle = L"验证😀.txt";
+    const auto unicodeDoc = document(runDir / L"docs", unicodeTitle, "unicode title\r\n");
+    const auto unicode = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(unicodeDoc), true).id);
+    const auto untitled1 = awaitEditor(backend, editor, fixtures.start(editor, L"/n", true).id);
+    const auto untitled2 = awaitEditor(backend, editor, fixtures.start(editor, L"/n", true).id);
+    require(until([&] { return listQuery(list, LVM_GETITEMCOUNT) == 4; }), "newly opened fixtures join automatically");
+    const auto labelsReady = until([&] {
+        const auto untitled = backend.title(untitled1.id);
+        if (untitled != backend.title(untitled2.id)) return false;
+        const auto visibleRows = rows(list);
+        return std::ranges::find(visibleRows, untitled + L" [1]", &Row::title) != visibleRows.end() &&
+               std::ranges::find(visibleRows, untitled + L" [2]", &Row::title) != visibleRows.end() &&
+               std::ranges::any_of(visibleRows, [&](const Row& row) { return row.title.find(unicodeTitle) != std::wstring::npos; });
+    });
+    if (!labelsReady) {
+        std::cout << "FAIL identical native captions and Unicode title did not reach accessible rows" << std::endl;
+        for (const auto& row : rows(list)) std::cout << "row " << row.index << ' ' << utf8(row.title) << std::endl;
+        std::cout << "untitled native " << utf8(backend.title(untitled1.id)) << " | " << utf8(backend.title(untitled2.id)) << std::endl;
+        std::cout << "unicode native " << utf8(backend.title(unicode.id)) << std::endl;
+    }
+    PostMessageW(untitled1.id.hwnd, WM_CLOSE, 0, 0);
+    PostMessageW(untitled2.id.hwnd, WM_CLOSE, 0, 0);
+    require(until([&] { return !IsWindow(untitled1.id.hwnd) && !IsWindow(untitled2.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 2; }),
+            "two unmodified editors close natively and disappear from the list");
+    passed("TC-01/04 new windows and native close");
+    if (labelsReady) passed("TC-02 Unicode title and duplicate untitled labels");
+
+    clickTab(L"sidebar-alpha", a.id);
+    require(key(a.id.hwnd, VK_END, VK_CONTROL) && type(a.id, L"after-release"), "leave a dirty temporary document before exit");
+    PostMessageW(panel, WM_CLOSE, 0, 0);
+    require(until([&] { return !IsWindow(panel); }) && IsWindow(a.id.hwnd) && IsWindow(unicode.id.hwnd) &&
+            sameFrame(frame(a.id.hwnd), originalA), "normal exit leaves both editors and restores original geometry");
+    SetForegroundWindow(a.id.hwnd);
+    require(until([&] { return editorFocused(a.id); }) && key(a.id.hwnd, 'S', VK_CONTROL) &&
+            until([&] { return fileContains(aFile, "after-release"); }), "unsaved edit survives normal exit");
+    passed("TC-16 normal release restores geometry and preserves unsaved text");
+
+    const auto again = fixtures.start(sidebar, L"--portable --diagnostics --editor " + quote(editor));
+    const auto panelAgain = awaitWindow(sideClass, again.id);
+    require(until([&] { return IsWindowVisible(panelAgain) != FALSE; }), "sidebar reopens with persisted configuration");
+    const auto duplicateInstance = fixtures.start(sidebar, L"--portable");
+    require(WaitForSingleObject(duplicateInstance.handle, 1800) == WAIT_OBJECT_0 && IsWindow(panelAgain), "second instance exits");
+    passed("TC-21 single instance and portable configuration reload");
+
+    if (performance) {
+        std::vector<Snapshot> extra;
+        for (int i = 0; i < 18; ++i) {
+            const auto doc = document(runDir / L"performance", (L"idle-" + std::to_wstring(i) + L".txt").c_str(), "idle\r\n");
+            extra.push_back(awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(doc), true).id));
+        }
+        const auto listAgain = GetDlgItem(panelAgain, listControl);
+        require(until([&] { return listQuery(listAgain, LVM_GETITEMCOUNT) == 20; }), "all 20 Notepad4 fixtures are registered");
+        Sleep(1200);
+        extra.push_back(a);
+        extra.push_back(unicode);
+        const auto sumEditor = [&](const auto measure) {
+            std::uint64_t total = 0;
+            for (const auto& member : extra) total += measure(fixtures.process(member.id.pid));
+            return total;
+        };
+        const auto wall0 = GetTickCount64();
+        const auto cpu0 = processTime(again.handle);
+        const auto editorCpu0 = sumEditor(processTime);
+        Sleep(60000);
+        const auto wall = GetTickCount64() - wall0;
+        const auto cpu = processTime(again.handle) - cpu0;
+        const auto editorCpu = sumEditor(processTime) - editorCpu0;
+        const auto cpuPercent = [wall](auto ticks) { return static_cast<double>(ticks) / (static_cast<double>(wall) * 100.0); };
+        std::cout << "TC-25 20 windows idle_ms=" << wall << " cpu_percent_one_core="
+                  << cpuPercent(cpu) << " sidebar_private_mib=" << static_cast<double>(privateBytes(again.handle)) / (1024.0 * 1024.0)
+                  << " notepad4_total_cpu_percent_one_core=" << cpuPercent(editorCpu)
+                  << " notepad4_total_private_mib=" << static_cast<double>(sumEditor(privateBytes)) / (1024.0 * 1024.0) << std::endl;
+    }
+
+    SetForegroundWindow(a.id.hwnd);
+    require(until([&] { return editorFocused(a.id); }) && type(a.id, L"after-crash"), "leave isolated unsaved text before Sidebar is terminated");
+    require(TerminateProcess(again.handle, 0) && WaitForSingleObject(again.handle, 2000) == WAIT_OBJECT_0 &&
+            IsWindowVisible(a.id.hwnd) && IsWindowVisible(unicode.id.hwnd) && !GetWindow(a.id.hwnd, GW_OWNER) &&
+            !(GetWindowLongPtrW(a.id.hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) && key(a.id.hwnd, 'S', VK_CONTROL) &&
+            until([&] { return fileContains(aFile, "after-crash"); }), "crash loses only Sidebar; editor remains accessible and saves normally");
+    passed("TC-17 only test Sidebar is terminated; original editors and unsaved text survive");
+    return labelsReady ? 0 : 1;
+}
+} // namespace
+
+int wmain(int argc, wchar_t** argv) {
+    if (argc < 5 || argc > 9) return 2;
+    bool performance = false, record = false, geometry = false, saveAs = false;
+    for (int i = 5; i < argc; ++i) {
+        const std::wstring_view option(argv[i]);
+        if (option == L"--performance") performance = true;
+        else if (option == L"--record") record = true;
+        else if (option == L"--geometry") geometry = true;
+        else if (option == L"--save-as") saveAs = true;
+        else return 2;
+    }
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    int result = 1;
+    try {
+        result = run(fs::absolute(argv[1]).make_preferred(), fs::absolute(argv[2]).make_preferred(),
+                     fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(), performance, record, geometry, saveAs);
+    } catch (const std::exception& error) {
+        std::cout << "FAIL " << error.what() << std::endl;
+    }
+    CoUninitialize();
+    return result;
+}
