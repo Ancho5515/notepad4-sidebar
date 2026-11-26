@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$EditorPath, [switch]$Performance, [switch]$Record, [switch]$Geometry, [switch]$SaveAs)
+param([Parameter(Mandatory)][string]$EditorPath, [switch]$Performance, [switch]$Record, [switch]$Geometry, [switch]$SaveAs, [switch]$Markdown)
 
 $ErrorActionPreference = 'Stop'
 $editor = (Resolve-Path -LiteralPath $EditorPath).ProviderPath
@@ -12,6 +12,7 @@ if ($Performance) { $testArgs += '--performance' }
 if ($Record) { $testArgs += '--record' }
 if ($Geometry) { $testArgs += '--geometry' }
 if ($SaveAs) { $testArgs += '--save-as' }
+if ($Markdown) { $testArgs += '--markdown' }
 Write-Output "Evidence: $dir"
 & (Join-Path $bin 'notepad_tests.exe') @testArgs | Tee-Object -FilePath (Join-Path $dir 'results.txt')
 exit $LASTEXITCODE

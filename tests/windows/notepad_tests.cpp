@@ -20,6 +20,17 @@ using namespace sidebar;
 namespace {
 constexpr auto sideClass = L"Notepad4Sidebar.Window";
 constexpr int maxButton = 101, minButton = 102, listControl = 104, closeButton = 105;
+constexpr int markdownControl = 115;
+
+std::wstring controlText(HWND child, std::size_t capacity = 4096) {
+    std::wstring text(capacity, L'\0');
+    DWORD_PTR copied{};
+    if (!child || !SendMessageTimeoutW(child, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()),
+                                      SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT, 160, &copied) ||
+        copied >= text.size()) return {};
+    text.resize(copied);
+    return text;
+}
 
 void require(bool result, const char* scenario) {
     if (!result) throw std::runtime_error(scenario);
@@ -198,9 +209,14 @@ bool drag(HWND target, POINT start, POINT end) {
 bool button(HWND sidebar, int id) {
     const auto hwnd = GetDlgItem(sidebar, id);
     RECT rect{};
+    const auto target = [&] {
+        auto point = center(fromWin(rect));
+        if (id == markdownControl) point.x = rect.left + pixels(7, GetDpiForWindow(hwnd));
+        return point;
+    };
     if (!hwnd || !until([&] {
         return IsWindowEnabled(hwnd) && IsWindowVisible(hwnd) && GetWindowRect(hwnd, &rect) &&
-               WindowFromPoint(center(fromWin(rect))) == hwnd;
+               WindowFromPoint(target()) == hwnd;
     }, 650)) {
         wchar_t hit[128]{}, foreground[128]{};
         GetClassNameW(WindowFromPoint(center(fromWin(rect))), hit, static_cast<int>(std::size(hit)));
@@ -208,7 +224,7 @@ bool button(HWND sidebar, int id) {
         std::wcerr << L"Button " << id << L" blocked, hit=" << hit << L" foreground=" << foreground << L"\n";
         return false;
     }
-    return click(hwnd, center(fromWin(rect)));
+    return click(hwnd, target());
 }
 
 LRESULT listQuery(HWND list, UINT message, WPARAM index = 0, LPARAM value = 0) {
@@ -245,8 +261,17 @@ std::vector<Row> rows(HWND list) {
 }
 
 Row findRow(HWND list, std::wstring_view prefix) {
-    for (const auto& row : rows(list)) if (row.title.find(prefix) != std::wstring::npos) return row;
-    throw std::runtime_error("find document row by accessible name");
+    Row match{};
+    if (until([&] {
+        for (const auto& row : rows(list)) {
+            if (row.title.find(prefix) != std::wstring::npos) {
+                match = row;
+                return true;
+            }
+        }
+        return false;
+    }, 1200)) return match;
+    throw std::runtime_error("find document row by accessible name: " + utf8(prefix));
 }
 
 bool key(HWND expected, WORD vk, WORD modifier = 0) {
@@ -336,7 +361,7 @@ void summarize(const char* label, std::vector<std::uint64_t> ms) {
 }
 
 int run(const fs::path& exe, const fs::path& source, const fs::path& host, const fs::path& runDir,
-        bool performance, bool record, bool geometry, bool saveAs) {
+        bool performance, bool record, bool geometry, bool saveAs, bool markdown) {
     require(!FindWindowW(sideClass, nullptr), "close any pre-existing Sidebar before validating");
     const auto editor = stage(source, runDir / L"editor", L"Notepad4.exe");
     const auto otherEditor = stage(source, runDir / L"other-editor", L"Notepad4.exe");
@@ -344,12 +369,14 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     Fixtures fixtures;
     Win32Backend backend;
     const auto aFile = document(runDir / L"docs", L"sidebar-alpha.txt", "alpha\r\n");
-    const auto bFile = document(runDir / L"docs", L"sidebar-beta.txt", "beta\r\n");
+    const auto bFile = markdown
+        ? document(runDir / L"docs", L"sidebar-beta.MD", "# 本地标题 😀\r\n\r\n**bold fixture**\r\n\r\n| Header | Value |\r\n| --- | --- |\r\n| A | B |\r\n")
+        : document(runDir / L"docs", L"sidebar-beta.txt", "beta\r\n");
     const auto outside = awaitEditor(backend, otherEditor, fixtures.start(otherEditor, L"/n", true).id);
     const auto a = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(aFile), true).id);
     const auto b = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(bFile), true).id);
     require(backend.title(a.id).find(L"sidebar-alpha.txt") != std::wstring::npos &&
-            backend.title(b.id).find(L"sidebar-beta.txt") != std::wstring::npos, "open exact fixture documents");
+            backend.title(b.id).find(bFile.filename().native()) != std::wstring::npos, "open exact fixture documents");
     require(backend.move(a.id, {320, 210, 1120, 790}) && backend.move(b.id, {410, 240, 1260, 840}) && until([&] {
         return sameFrame(frame(a.id.hwnd), {320, 210, 1120, 790}) && sameFrame(frame(b.id.hwnd), {410, 240, 1260, 840});
     }), "set distinct pre-management positions");
@@ -361,7 +388,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     SetForegroundWindow(b.id.hwnd);
     if (GetForegroundWindow() != b.id.hwnd) click(b.id.hwnd, captionPoint(b.id.hwnd, HTCAPTION));
     if (!until([&] { return GetForegroundWindow() == b.id.hwnd; }, 650)) {
-        std::cout << "Bring this run's sidebar-beta.txt fixture to the foreground." << std::endl;
+        std::cout << "Bring this run's sidebar-beta fixture to the foreground." << std::endl;
         require(until([&] { return GetForegroundWindow() == b.id.hwnd; }, 20000), "fixture editor starts in foreground");
     }
     const auto app = fixtures.start(sidebar, L"--portable --diagnostics --editor " + quote(editor));
@@ -391,6 +418,160 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
                 "clicked row reaches real editor focus and selection");
         return GetTickCount64() - start;
     };
+
+    if (markdown) {
+        const auto scintilla = FindWindowExW(b.id.hwnd, nullptr, L"Scintilla", nullptr);
+        require(until([&] { return editorFocused(b.id); }) && key(b.id.hwnd, VK_END, VK_CONTROL) && type(b.id, L"未保存探针"),
+                "edit dedicated Markdown fixture in real Notepad4");
+        const bool unsaved = until([&] {
+            const auto text = controlText(scintilla);
+            return text.find(L"本地标题 😀") != std::wstring::npos && text.find(L"未保存探针") != std::wstring::npos;
+        });
+        key(b.id.hwnd, 'Z', VK_CONTROL);
+        require(unsaved && !fileContains(bFile, "未保存探针"), "standard cross-process WM_GETTEXT returns unsaved UTF-16 text");
+        passed("FR-17 native Notepad4 returns unsaved Unicode text through WM_GETTEXT");
+
+        const auto checkbox = GetDlgItem(panel, markdownControl);
+        const auto previewWindow = [&] {
+            const HWND window = FindWindowW(L"Notepad4Sidebar.MarkdownPreview", nullptr);
+            DWORD pid{};
+            GetWindowThreadProcessId(window, &pid);
+            return pid == app.id && IsWindowVisible(window) ? window : nullptr;
+        };
+        const auto previewText = [&] { return controlText(FindWindowExW(previewWindow(), nullptr, L"RICHEDIT50W", nullptr), 512); };
+        const auto hasPreviewText = [&](std::wstring_view text) { return previewWindow() && previewText().find(text) != std::wstring::npos; };
+        const auto halfLayout = [&](Rect full) {
+            const auto preview = previewWindow();
+            const int seam = full.left + full.width() / 2;
+            const Rect expectedEditor{full.left, full.top, seam, full.bottom};
+            return preview && sameFrame(frame(preview), Rect{seam, full.top, full.right, full.bottom}) &&
+                   sameFrame(frame(a.id.hwnd), expectedEditor) && sameFrame(frame(b.id.hwnd), expectedEditor);
+        };
+        require(checkbox && listQuery(checkbox, BM_GETCHECK) == BST_UNCHECKED && !previewWindow(), "preview opt-in starts off");
+        const auto normal = frame(b.id.hwnd);
+        const auto memoryBefore = privateBytes(app.handle);
+        const bool opened = button(panel, markdownControl) && until([&] {
+            return halfLayout(normal) && editorFocused(b.id) && hasPreviewText(L"本地标题 😀");
+        }, 3500);
+        if (!opened) {
+            std::cout << "checkbox=" << listQuery(checkbox, BM_GETCHECK) << " editor_focused=" << editorFocused(b.id)
+                      << " sidebar_focused=" << (GetForegroundWindow() == panel) << " preview=" << previewWindow()
+                      << " preview_text=" << utf8(previewText()) << '\n';
+            showRect("editor before", normal);
+            showRect("editor actual", frame(b.id.hwnd));
+        }
+        require(opened, "opt-in halves the floating layout and returns focus to Scintilla");
+        auto formatted = previewText();
+        require(formatted.find(L"# 本地标题") == std::wstring::npos && formatted.find(L"bold fixture") != std::wstring::npos &&
+                formatted.find(L"**bold fixture**") == std::wstring::npos && formatted.find(L"Header") != std::wstring::npos,
+                "native preview displays headings, emphasis, Unicode and tables as rendered text");
+        require(!(GetWindowLongPtrW(previewWindow(), GWL_EXSTYLE) & WS_EX_TOPMOST), "preview is an ordinary independent top-level window");
+        passed("TC-26 default off, native formatted preview, floating split and focus preserved");
+
+        require(key(b.id.hwnd, VK_HOME, VK_CONTROL) && until([&] { return editorFocused(b.id); }), "go to first previewed line");
+        std::vector<std::uint64_t> refreshTimes;
+        for (int n = 0; n < 20; ++n) {
+            const std::wstring mark = L"live-" + std::to_wstring(n) + L" ";
+            const auto started = GetTickCount64();
+            require(type(b.id, mark) && until([&] { return hasPreviewText(mark) && editorFocused(b.id); }, 1300),
+                    "unsaved keyboard edits show in the preview without moving the caret to the renderer");
+            refreshTimes.push_back(GetTickCount64() - started);
+        }
+        require(!fileContains(bFile, "live-19"), "rendered text remains unsaved on disk");
+        summarize("TC-27 unsaved edit to visible Markdown", refreshTimes);
+
+        require(key(b.id.hwnd, 'F', VK_CONTROL), "open real Notepad4 find dialog");
+        HWND findDialog{};
+        require(until([&] {
+            findDialog = backend.popup(b.id);
+            return findDialog && GetForegroundWindow() == findDialog && !previewWindow();
+        }), "owned find dialog takes precedence over preview");
+        require(key(findDialog, VK_ESCAPE) && until([&] { return editorFocused(b.id) && hasPreviewText(L"live-19"); }),
+                "returning from the find dialog resumes live preview");
+
+        clickTab(L"sidebar-alpha", a.id);
+        require(until([&] { return !previewWindow() && sameFrame(frame(a.id.hwnd), normal) && sameFrame(frame(b.id.hwnd), normal); }),
+                "switching to plain text hides the preview and restores the entire editor area");
+        clickTab(L"sidebar-beta", b.id);
+        require(until([&] { return halfLayout(normal) && hasPreviewText(L"live-19"); }), "return to Markdown restores the live preview");
+        const Rect fill{monitor.work.left + pixels(200, monitor.dpi), monitor.work.top, monitor.work.right, monitor.work.bottom};
+        require(button(panel, maxButton) && until([&] { return halfLayout(fill); }), "preview uses exact half of remaining maximized work area");
+        clickTab(L"sidebar-beta", b.id);
+        require(button(panel, markdownControl) && until([&] {
+            return !previewWindow() && sameFrame(frame(b.id.hwnd), fill) && editorFocused(b.id);
+        }), "unchecking hides preview and restores full width in maximized layout");
+        require(button(panel, markdownControl) && until([&] { return halfLayout(fill) && hasPreviewText(L"live-19"); }),
+                "re-enabling reconstructs current unsaved preview");
+        require(button(panel, maxButton) && until([&] { return halfLayout(normal); }), "restore uses original floating width before dividing");
+        require(button(panel, minButton) && until([&] { return IsIconic(a.id.hwnd) && IsIconic(b.id.hwnd) && !previewWindow(); }),
+                "group minimize also hides the preview");
+        PostMessageW(b.id.hwnd, WM_SYSCOMMAND, SC_RESTORE, 0);
+        const bool resumed = until([&] { return halfLayout(normal) && editorFocused(b.id) && hasPreviewText(L"live-19"); });
+        if (!resumed) {
+            std::cout << "restore a_minimized=" << IsIconic(a.id.hwnd) << " b_minimized=" << IsIconic(b.id.hwnd)
+                      << " editor_focused=" << editorFocused(b.id) << " preview=" << previewWindow() << '\n';
+        }
+        require(resumed, "restoring the group resumes its floating Markdown preview");
+        passed("TC-28 ordinary tabs, checkbox, maximization and restore maintain the correct widths");
+
+        std::string large = "# large-only-marker\r\n\r\n";
+        while (large.size() < 160 * 1024) large += "Paragraph with **bold** and `formatting` for the live preview performance check.\r\n\r\n";
+        const auto largeFile = document(runDir / L"docs", L"large.md", large);
+        const auto largeEditor = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(largeFile), true).id);
+        require(until([&] { return listQuery(list, LVM_GETITEMCOUNT) == 3; }), "large document joins as a separate editor");
+        clickTab(L"large.md", largeEditor.id);
+        require(until([&] { return hasPreviewText(L"large-only-marker") && previewText().find(L"live-19") == std::wstring::npos; }, 2800),
+                "large Markdown has the current tab content");
+        std::vector<std::uint64_t> largeTimes;
+        require(key(largeEditor.id.hwnd, VK_HOME, VK_CONTROL), "type into large Markdown fixture");
+        for (int n = 0; n < 6; ++n) {
+            const std::wstring mark = L"large-edit-" + std::to_wstring(n) + L" ";
+            const auto started = GetTickCount64();
+            require(type(largeEditor.id, mark) && until([&] { return hasPreviewText(mark) && editorFocused(largeEditor.id); }, 1800),
+                    "large current document refreshes while leaving the editor focused");
+            largeTimes.push_back(GetTickCount64() - started);
+        }
+        summarize("TC-29 160 KiB unsaved edit to visible Markdown", largeTimes);
+        for (int n = 0; n < 10; ++n) {
+            clickTab(L"sidebar-beta", b.id);
+            clickTab(L"large.md", largeEditor.id);
+        }
+        require(until([&] { return hasPreviewText(L"large-edit-5") && previewText().find(L"live-19") == std::wstring::npos; }),
+                "rapid tab changes discard stale previews");
+
+        if (performance) {
+            const auto wallStart = GetTickCount64();
+            const auto cpuStart = processTime(app.handle);
+            Sleep(20000);
+            const auto cpu = processTime(app.handle) - cpuStart;
+            const auto wall = GetTickCount64() - wallStart;
+            std::cout << "TC-29 idle 160 KiB sample_ms=" << wall << " sidebar_cpu_percent_one_core="
+                      << static_cast<double>(cpu) / (static_cast<double>(wall) * 100.0) << " private_mib="
+                      << static_cast<double>(privateBytes(app.handle)) / (1024.0 * 1024.0) << " before_preview_private_mib="
+                      << static_cast<double>(memoryBefore) / (1024.0 * 1024.0) << std::endl;
+        }
+
+        require(key(largeEditor.id.hwnd, 'S', VK_CONTROL) && until([&] { return fileContains(largeFile, "large-edit-5"); }),
+                "save only the isolated large fixture for cleanup");
+        PostMessageW(largeEditor.id.hwnd, WM_CLOSE, 0, 0);
+        require(until([&] { return !IsWindow(largeEditor.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 2; }), "closed Markdown window leaves the group");
+        const auto oversizeFile = document(runDir / L"docs", L"oversize.md", std::string(320 * 1024, 'x'));
+        const auto oversize = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(oversizeFile), true).id);
+        require(until([&] { return listQuery(list, LVM_GETITEMCOUNT) == 3; }), "oversize fixture opens");
+        clickTab(L"oversize.md", oversize.id);
+        require(until([&] { return hasPreviewText(L"256 KiB"); }), "oversize input has explicit status instead of unbounded rendering");
+        PostMessageW(oversize.id.hwnd, WM_CLOSE, 0, 0);
+        require(until([&] { return !IsWindow(oversize.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 2; }), "oversize fixture closes");
+        passed("TC-29 large documents, rapid switching, idle resource measurement and size limit");
+
+        clickTab(L"sidebar-beta", b.id);
+        require(key(b.id.hwnd, 'S', VK_CONTROL) && until([&] { return fileContains(bFile, "live-19"); }), "save only the edited Markdown test document");
+        PostMessageW(b.id.hwnd, WM_CLOSE, 0, 0);
+        require(until([&] { return !IsWindow(b.id.hwnd) && !previewWindow() && sameFrame(frame(a.id.hwnd), normal); }),
+                "closing the last Markdown tab restores full editing space for the remaining document");
+        passed("TC-28 last Markdown tab closes its preview");
+        return 0;
+    }
 
     if (saveAs) {
         const auto rebar = FindWindowExW(b.id.hwnd, nullptr, REBARCLASSNAMEW, nullptr);
@@ -761,14 +942,15 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 5 || argc > 9) return 2;
-    bool performance = false, record = false, geometry = false, saveAs = false;
+    if (argc < 5 || argc > 10) return 2;
+    bool performance = false, record = false, geometry = false, saveAs = false, markdown = false;
     for (int i = 5; i < argc; ++i) {
         const std::wstring_view option(argv[i]);
         if (option == L"--performance") performance = true;
         else if (option == L"--record") record = true;
         else if (option == L"--geometry") geometry = true;
         else if (option == L"--save-as") saveAs = true;
+        else if (option == L"--markdown") markdown = true;
         else return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -776,7 +958,7 @@ int wmain(int argc, wchar_t** argv) {
     int result = 1;
     try {
         result = run(fs::absolute(argv[1]).make_preferred(), fs::absolute(argv[2]).make_preferred(),
-                     fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(), performance, record, geometry, saveAs);
+                     fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(), performance, record, geometry, saveAs, markdown);
     } catch (const std::exception& error) {
         std::cout << "FAIL " << error.what() << std::endl;
     }

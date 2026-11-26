@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -28,6 +29,19 @@ struct WindowId {
     DWORD pid{}, thread{};
     std::uint64_t started{};
     bool operator==(const WindowId&) const = default;
+};
+
+struct MarkdownSource {
+    WindowId window;
+    std::uint64_t member;
+    std::wstring document;
+    bool operator==(const MarkdownSource&) const = default;
+};
+
+enum class TextStatus { Ready, Skipped, Unavailable, TooLarge };
+struct MarkdownText {
+    TextStatus status;
+    std::wstring text;
 };
 
 struct Observation {
@@ -55,6 +69,7 @@ public:
     bool matches(const WindowId& id) const;
     std::optional<Observation> observe(const WindowId& id) const;
     std::wstring title(const WindowId& id) const;
+    MarkdownText markdownText(const MarkdownSource& source, std::stop_token canceled) const;
     HWND rootOwner(HWND window) const;
     HWND popup(const WindowId& id) const;
     bool menuOpen(HWND foreground) const;

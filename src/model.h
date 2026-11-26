@@ -28,6 +28,18 @@ inline Rect fit(Rect rect, Rect work, int minWidth, int minHeight) {
 }
 
 struct Panes { Rect sidebar, editor; };
+struct PreviewPanes { Rect editor, preview; };
+
+inline std::optional<PreviewPanes> splitPreview(Rect full, unsigned dpi) {
+    if (full.width() < 2 * pixels(240, dpi)) return std::nullopt;
+    const int seam = full.left + full.width() / 2;
+    return PreviewPanes{{full.left, full.top, seam, full.bottom}, {seam, full.top, full.right, full.bottom}};
+}
+
+inline Rect restoreEditorWidth(Rect half, int previousFullWidth) {
+    half.right = half.left + 2 * half.width() + (previousFullWidth % 2);
+    return half;
+}
 
 inline Panes splitLayout(Rect work, std::optional<Rect> floating, int widthDip, unsigned dpi) {
     const int requested = pixels(std::clamp(widthDip, 140, 360), dpi);

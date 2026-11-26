@@ -11,6 +11,12 @@ struct Tab {
     bool operator==(const Tab&) const = default;
 };
 
+struct MarkdownPane {
+    MarkdownSource source;
+    Rect bounds;
+    unsigned dpi;
+};
+
 class GroupController {
 public:
     GroupController(Settings settings, Diagnostics& log);
@@ -24,6 +30,7 @@ public:
 
     void chooseEditor(std::wstring path);
     void setWidth(int dip);
+    void setMarkdownPreview(bool enabled);
     void activate(std::uint64_t key);
     void close(std::uint64_t key);
     void toggleMaximize();
@@ -38,6 +45,7 @@ public:
     std::wstring status() const;
     void notice(std::wstring text);
     std::optional<Rect> sidebarRect() const;
+    std::optional<MarkdownPane> markdownPane() const;
     bool hasForeground() const;
     bool foregroundIsPopup() const;
     bool hasAvailable() const;
@@ -54,7 +62,7 @@ public:
 
 private:
     enum class Management { Running, Paused, Detached };
-    enum class Reason { Discovery, User, NativeMaximize, Minimize, Restore, Drag, Display, Correction };
+    enum class Reason { Discovery, User, NativeMaximize, Minimize, Restore, Drag, Display, Correction, Preview };
     struct Job {
         Reason reason;
         std::uint64_t serial, started, due;
@@ -87,6 +95,10 @@ private:
     void seedLayout();
     void setMonitor(Monitor monitor, bool carryNormal);
     void rememberNormal();
+    Rect fullEditorRect() const;
+    Rect editorTarget() const;
+    bool shouldSplitPreview() const;
+    void syncPreviewLayout();
     void planLayout(Reason reason, bool restoreIconic = false);
     void planMember(Member& member, Reason reason, bool restoreIconic, std::uint64_t serial);
     void advance(Member& member, std::uint64_t now);
@@ -110,8 +122,10 @@ private:
     std::optional<RestoreIntent> restoreIntent_;
     std::uint64_t active_ = 0, dragged_ = 0, finishedDrag_ = 0, generation_ = 0, serial_ = 0;
     std::uint64_t minimizeGuard_ = 0, restoreCandidate_ = 0;
+    int dragFullWidth_ = 0;
     HWND foreground_{};
     bool rescan_ = false, inaccessible_ = false, settingsChanged_ = false, exiting_ = false;
+    bool previewEnabled_ = false, previewSplit_ = false;
     unsigned releaseFailures_ = 0;
     std::wstring notice_;
 };

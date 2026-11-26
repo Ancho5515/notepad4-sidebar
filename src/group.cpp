@@ -1,5 +1,7 @@
 #include "group.h"
+#include "markdown.h"
 
+#include <cstdlib>
 #include <map>
 
 namespace sidebar {
@@ -182,6 +184,16 @@ void GroupController::events(const std::vector<WindowEvent>& batch) {
         if (event.type == EVENT_OBJECT_HIDE || event.type == EVENT_OBJECT_CLOAKED ||
             event.type == EVENT_OBJECT_UNCLOAKED || event.type == EVENT_OBJECT_SHOW) rescan_ = true;
         if (event.type == EVENT_SYSTEM_MOVESIZESTART && !paused() && !minimized() && member->key == active_) {
+            const bool switchingPreview = member->job && member->job->reason == Reason::Preview;
+            dragFullWidth_ = 0;
+            if (monitor_ && (previewSplit_ || switchingPreview)) {
+                const auto full = fullEditorRect();
+                const auto split = splitPreview(full, monitor_->dpi);
+                const auto width = switchingPreview
+                    ? backend_.observe(member->original.id).value_or(member->state).visible.width() : member->state.visible.width();
+                if (split && std::abs(width - split->editor.width()) < std::abs(width - full.width()))
+                    dragFullWidth_ = full.width();
+            }
             member->job.reset();
             dragged_ = member->key;
         }
@@ -213,7 +225,10 @@ void GroupController::tick() {
     if (rescan_) scan();
     foreground_ = GetForegroundWindow();
     const auto actual = byWindow(backend_.rootOwner(foreground_));
-    if (actual) actual->dirty = true;
+    if (actual) {
+        actual->dirty = true;
+        if (previewEnabled_) actual->title = backend_.title(actual->original.id);
+    }
     std::uint64_t nativeMax = 0;
     bool nativeMin = false;
     for (auto& member : members_) {
@@ -229,7 +244,11 @@ void GroupController::tick() {
         member.state = *state;
         if (paused()) continue;
         if (minimized()) {
-            if (actual == &member && previous.iconic && !state->iconic) restoreCandidate_ = member.key;
+            if (actual == &member && !state->iconic && (previous.iconic || restoreCandidate_ == member.key)) {
+                restoreCandidate_ = member.key;
+                // A native restore can arrive before our queued minimize was confirmed.
+                if (member.job && member.job->reason == Reason::Minimize) member.job.reset();
+            }
             continue;
         }
         if (member.key == previouslyActive && !previous.iconic && state->iconic) nativeMin = true;
@@ -242,7 +261,7 @@ void GroupController::tick() {
         }
         if (!member.job && !member.failed && !state->iconic && !state->blocked && monitor_ &&
             dragged_ != member.key && finishedDrag_ != member.key && !state->zoomed) {
-            const auto expected = geometry_.panes(monitor_->work, settings_.width, monitor_->dpi).editor;
+            const auto expected = editorTarget();
             if (!sameFrame(state->visible, expected)) planMember(member, Reason::Correction, false, ++serial_);
         }
     }
@@ -265,13 +284,18 @@ void GroupController::tick() {
     const bool ended = finishedDrag_ != 0;
     if (const auto* drag = byKey(ended ? finishedDrag_ : dragged_); drag && !paused() && !drag->state.iconic && !drag->state.zoomed) {
         setMonitor(monitorAt(drag->state.visible), filled());
-        if (!filled()) geometry_.normal = fromEditor(drag->state.visible, monitor_->work, settings_.width, monitor_->dpi);
+        if (!filled()) {
+            const auto editor = dragFullWidth_ ? restoreEditorWidth(drag->state.visible, dragFullWidth_) : drag->state.visible;
+            geometry_.normal = fromEditor(editor, monitor_->work, settings_.width, monitor_->dpi);
+        }
         if (ended) {
             rememberNormal();
             planLayout(Reason::Drag);
         }
     }
     finishedDrag_ = 0;
+    if (!dragged_) dragFullWidth_ = 0;
+    syncPreviewLayout();
 
     if (!paused()) {
         for (auto& member : members_) advance(member, now);
@@ -303,6 +327,7 @@ bool GroupController::busy() const {
 }
 
 void GroupController::planLayout(Reason reason, bool restoreIconic) {
+    if (!dragged_) previewSplit_ = shouldSplitPreview();
     const auto serial = ++serial_;
     for (auto& member : members_) planMember(member, reason, restoreIconic, serial);
 }
@@ -310,12 +335,13 @@ void GroupController::planLayout(Reason reason, bool restoreIconic) {
 void GroupController::planMember(Member& member, Reason reason, bool restoreIconic, std::uint64_t serial) {
     if (paused() || minimized() || !monitor_ || !member.available || dragged_ == member.key ||
         (member.state.iconic && !restoreIconic)) return;
-    if (reason == Reason::User || reason == Reason::Restore || reason == Reason::Drag || reason == Reason::Display) {
+    if (reason == Reason::User || reason == Reason::Restore || reason == Reason::Drag || reason == Reason::Display ||
+        reason == Reason::Preview) {
         member.failed = false;
         member.corrections = {};
     }
     if (member.failed || member.state.blocked) return;
-    const auto target = geometry_.panes(monitor_->work, settings_.width, monitor_->dpi).editor;
+    const auto target = editorTarget();
     if (member.job && member.job->target == target && reason == Reason::Correction) return;
     const auto now = GetTickCount64();
     if (reason == Reason::Correction && !member.corrections.take(now)) {
@@ -352,7 +378,7 @@ void GroupController::advance(Member& member, std::uint64_t now) {
     const auto& id = member.original.id;
     bool submitted = false;
     if (minimizing) {
-        if (job.placements++ < 2) submitted = backend_.minimize(id);
+        if (job.placements++ == 0) submitted = backend_.minimize(id);
     } else if (state.zoomed || state.iconic) {
         if (state.iconic && !job.restoreIconic) {
             member.job.reset();
@@ -369,7 +395,7 @@ void GroupController::advance(Member& member, std::uint64_t now) {
         return;
     }
     member.touched = true;
-    job.due = now + 165;
+    job.due = now + (minimizing ? 550 : 165);
 }
 
 void GroupController::fail(Member& member, std::wstring message, bool pause) {
@@ -414,6 +440,11 @@ void GroupController::setWidth(int dip) {
     settingsChanged_ = true;
     rememberNormal();
     planLayout(Reason::User);
+}
+
+void GroupController::setMarkdownPreview(bool enabled) {
+    previewEnabled_ = enabled;
+    syncPreviewLayout();
 }
 
 void GroupController::activate(std::uint64_t key) {
@@ -532,6 +563,8 @@ void GroupController::releaseAll() {
     activation_.reset();
     restoreIntent_.reset();
     active_ = dragged_ = finishedDrag_ = restoreCandidate_ = 0;
+    dragFullWidth_ = 0;
+    previewSplit_ = false;
     geometry_ = {};
     monitor_.reset();
 }
@@ -570,6 +603,9 @@ std::wstring GroupController::status() const {
     if (!hasAvailable()) return L"等待 Notepad4 打开窗口。";
     if (std::ranges::any_of(members_, [](const Member& m) { return m.available && m.state.blocked; }))
         return L"请先处理 Notepad4 的对话框。";
+    const auto* member = byKey(active_);
+    if (previewEnabled_ && member && monitor_ && !markdownDocument(member->title).empty() &&
+        !splitPreview(fullEditorRect(), monitor_->dpi)) return L"扩大编辑区域后可显示预览。";
     return L"";
 }
 
@@ -578,6 +614,38 @@ void GroupController::notice(std::wstring text) { notice_ = std::move(text); }
 std::optional<Rect> GroupController::sidebarRect() const {
     if (!monitor_ || !hasAvailable() || paused() || minimized()) return std::nullopt;
     return geometry_.panes(monitor_->work, settings_.width, monitor_->dpi).sidebar;
+}
+
+Rect GroupController::fullEditorRect() const {
+    return geometry_.panes(monitor_->work, settings_.width, monitor_->dpi).editor;
+}
+
+Rect GroupController::editorTarget() const {
+    const auto full = fullEditorRect();
+    if (previewSplit_) {
+        if (const auto split = splitPreview(full, monitor_->dpi)) return split->editor;
+    }
+    return full;
+}
+
+bool GroupController::shouldSplitPreview() const {
+    const auto* member = previewEnabled_ ? byKey(active_) : nullptr;
+    return member && monitor_ && member->state.canLayout && !markdownDocument(member->title).empty() &&
+           splitPreview(fullEditorRect(), monitor_->dpi).has_value();
+}
+
+void GroupController::syncPreviewLayout() {
+    if (!dragged_ && shouldSplitPreview() != previewSplit_) planLayout(Reason::Preview);
+}
+
+std::optional<MarkdownPane> GroupController::markdownPane() const {
+    if (!previewSplit_ || paused() || minimized() || exiting() || dragged_ || !monitor_) return std::nullopt;
+    const auto* member = byKey(active_);
+    if (!member || member->state.blocked || member->state.iconic || member->state.zoomed) return std::nullopt;
+    const auto split = splitPreview(fullEditorRect(), monitor_->dpi);
+    const auto document = markdownDocument(member->title);
+    if (!split || document.empty() || !sameFrame(member->state.visible, split->editor)) return std::nullopt;
+    return MarkdownPane{{member->original.id, member->key, std::wstring(document)}, split->preview, monitor_->dpi};
 }
 
 bool GroupController::hasForeground() const {

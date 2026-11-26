@@ -8,6 +8,9 @@
 - [多标签需求 #165](https://github.com/zufuliu/notepad4/issues/165)：官方多标签需求与结构讨论。该项目的真正多文档改造与本项目的外部窗口管理是不同实现路线。
 - [Notepad4 主程序源码](https://github.com/zufuliu/notepad4/blob/main/src/Notepad4.cpp)：主窗口、编辑器创建及消息处理。目标版本的类名和行为仍要以本地程序验证。
 - [v26.10r6392 主窗口定义](https://github.com/zufuliu/notepad4/blob/v26.10r6392/src/Notepad4.h)：`WC_NOTEPAD4` 定义为 `Notepad4`。
+- [v26.10r6392 的 Scintilla Win32 实现](https://github.com/zufuliu/notepad4/blob/v26.10r6392/scintilla/win32/ScintillaWin.cxx#L1802-L1837)：`WM_GETTEXT` 返回当前 UTF-16 文本。实测包含未保存内容。
+- [Notepad4Markdown](https://github.com/2kil/Notepad4Markdown)：参考基于编辑内容的刷新合并和过期结果丢弃。
+- [md4c 0.5.3](https://github.com/mity/md4c/tree/release-0.5.3)：Markdown 解析器，MIT 许可，随项目源码固定版本。
 
 本项目通过公开窗口接口配合原程序，不依赖 MultiPad4 或其插件，不包含原版 Notepad4 二进制。
 
@@ -21,6 +24,8 @@
 | [SetWindowPos](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-setwindowpos) | 定位、尺寸和 Z 顺序；不激活及异步参数 |
 | [ShowWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindow) | 显示状态转换的原生语义 |
 | [ShowWindowAsync](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-showwindowasync) | 排队请求恢复和最小化，无需等待编辑器处理 |
+| [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw) | 使用有超时的只读消息读取前台 Markdown 编辑控件 |
+| [Rich Edit 文档流](https://learn.microsoft.com/en-us/windows/win32/controls/use-streams) | 通过 `EM_STREAMIN` 将本地生成的 RTF 交给预览窗口 |
 | [GetWindowPlacement](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowplacement) | 获取当前显示状态和原生还原信息 |
 | [WINDOWPLACEMENT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement) | 与屏幕定位坐标不同的放置坐标规则 |
 | [IsZoomed](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-iszoomed) | 检测原生最大化，不能代替逻辑组状态 |

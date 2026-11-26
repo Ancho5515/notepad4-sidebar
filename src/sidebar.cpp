@@ -1,4 +1,5 @@
 #include "group.h"
+#include "preview.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -14,11 +15,11 @@ constexpr wchar_t appName[] = L"Notepad4 Sidebar";
 constexpr wchar_t windowClass[] = L"Notepad4Sidebar.Window";
 constexpr wchar_t instanceName[] = L"Local\\Notepad4Sidebar.Instance";
 constexpr UINT eventsMessage = WM_APP + 1, trayMessage = WM_APP + 2, setupMessage = WM_APP + 3,
-               presentMessage = WM_APP + 4, displayMessage = WM_APP + 5;
+               presentMessage = WM_APP + 4, displayMessage = WM_APP + 5, previewMessage = WM_APP + 6;
 constexpr UINT_PTR tickTimer = 1, scanTimer = 2;
 enum Command : UINT {
     Maximize = 101, Minimize, Options, TabList, CloseTab, Refresh, ChooseEditor,
-    Wider, Narrower, Pause, DetachTab, DetachAll, Present, Quit, PathChoice = 1000
+    Wider, Narrower, Pause, DetachTab, DetachAll, Present, Quit, Markdown, PathChoice = 1000
 };
 
 class SidebarWindow {
@@ -46,7 +47,7 @@ private:
     bool ownForeground() const;
     std::uint64_t rowKey(int index) const;
 
-    HWND window_{}, title_{}, max_{}, min_{}, options_{}, list_{}, close_{}, status_{};
+    HWND window_{}, title_{}, max_{}, min_{}, options_{}, markdown_{}, list_{}, close_{}, status_{};
     HFONT font_{};
     UINT taskbarCreated_{};
     NOTIFYICONDATAW tray_{};
@@ -54,6 +55,7 @@ private:
     Diagnostics log_;
     GroupController group_;
     WinEventObserver observer_;
+    PreviewWindow preview_;
     std::vector<Tab> rows_;
     std::wstring currentStatus_;
     std::uint64_t hideAt_ = 0;
@@ -96,6 +98,7 @@ void SidebarWindow::createControls() {
     max_ = child(WC_BUTTONW, L"最大化", WS_TABSTOP, Maximize);
     min_ = child(WC_BUTTONW, L"最小化", WS_TABSTOP, Minimize);
     options_ = child(WC_BUTTONW, L"菜单", WS_TABSTOP, Options);
+    markdown_ = child(WC_BUTTONW, L"Markdown 预览", BS_AUTOCHECKBOX | WS_TABSTOP, Markdown);
     list_ = child(WC_LISTVIEWW, L"文档标签", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
                   LVS_NOCOLUMNHEADER, TabList, WS_EX_CLIENTEDGE);
     ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
@@ -115,7 +118,7 @@ void SidebarWindow::refreshFont() {
     if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, GetDpiForWindow(window_))) return;
     const auto font = CreateFontIndirectW(&metrics.lfMessageFont);
     if (!font) return;
-    for (const auto control : {title_, max_, min_, options_, list_, close_, status_}) {
+    for (const auto control : {title_, max_, min_, options_, markdown_, list_, close_, status_}) {
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     }
     if (font_) DeleteObject(font_);
@@ -131,11 +134,12 @@ void SidebarWindow::placeControls() {
     const int pad = dip(5), gap = dip(3), height = dip(27);
     const int width = std::max(0, static_cast<int>(client.right) - 2 * pad);
     const int columns = std::max(0, (width - 2 * gap) / 3);
-    const int listTop = dip(64), listBottom = std::max(listTop, static_cast<int>(client.bottom) - dip(78));
+    const int listTop = dip(91), listBottom = std::max(listTop, static_cast<int>(client.bottom) - dip(78));
     MoveWindow(title_, pad, dip(7), width, dip(20), TRUE);
     MoveWindow(max_, pad, dip(31), columns, height, TRUE);
     MoveWindow(min_, pad + columns + gap, dip(31), columns, height, TRUE);
     MoveWindow(options_, pad + 2 * (columns + gap), dip(31), std::max(0, width - 2 * (columns + gap)), height, TRUE);
+    MoveWindow(markdown_, pad + dip(2), dip(62), std::max(0, width - dip(2)), dip(25), TRUE);
     MoveWindow(list_, pad, listTop, width, listBottom - listTop, TRUE);
     const int scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
     ListView_SetColumnWidth(list_, 0, std::max(0, width - scrollbar - dip(4)));
@@ -177,6 +181,7 @@ void SidebarWindow::render() {
     const BOOL groupControls = !group_.paused() && !group_.minimized() && group_.hasAvailable();
     EnableWindow(max_, groupControls);
     EnableWindow(min_, groupControls);
+    EnableWindow(markdown_, !group_.paused());
     EnableWindow(close_, actual >= 0);
     auto status = group_.status();
     if (status.empty() && hookFailed_) status = L"部分窗口事件不可用，可手动刷新。";
@@ -219,6 +224,13 @@ void SidebarWindow::render() {
             } else if (!hideAt_) hideAt_ = now + 140;
         }
     }
+    if (!openMenu_ && !dragging_ && (own || nearGroup) && !group_.foregroundIsPopup()) {
+        if (const auto pane = group_.markdownPane()) {
+            preview_.show(*pane);
+            return;
+        }
+    }
+    preview_.hide();
 }
 
 bool SidebarWindow::ownForeground() const {
@@ -265,6 +277,7 @@ void SidebarWindow::pickEditor() {
     dialog.lpstrTitle = L"选择原版 Notepad4 可执行文件";
     dialog.Flags = OFN_NOCHANGEDIR | OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST;
     openMenu_ = true;
+    preview_.hide();
     if (GetOpenFileNameW(&dialog)) {
         file.resize(wcslen(file.c_str()));
         group_.chooseEditor(std::move(file));
@@ -297,6 +310,7 @@ void SidebarWindow::menu(POINT point, bool rowMenu, std::uint64_t tab) {
         entry(Quit, L"解除管理并退出");
     }
     openMenu_ = true;
+    preview_.hide();
     SetForegroundWindow(window_);
     const UINT selected = TrackPopupMenuEx(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
                                            point.x, point.y, window_, nullptr);
@@ -347,6 +361,20 @@ void SidebarWindow::command(UINT id, std::uint64_t tab) {
     case DetachAll: group_.detachAll(); break;
     case Present: present(); break;
     case Quit: observer_.stop(); group_.exit(); break;
+    case Markdown: {
+        const bool checked = Button_GetCheck(markdown_) == BST_CHECKED;
+        log_.write(checked ? "markdown_enabled" : "markdown_disabled");
+        if (checked && !preview_.create(window_, previewMessage)) {
+            Button_SetCheck(markdown_, BST_UNCHECKED);
+            group_.notice(L"无法创建 Markdown 预览窗口。");
+            log_.write("markdown_view_failed");
+            break;
+        }
+        if (!checked) preview_.hide();
+        group_.setMarkdownPreview(checked);
+        if (group_.active()) group_.activate(group_.active());
+        break;
+    }
     default: break;
     }
     step();
@@ -377,6 +405,10 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
     case WM_ACTIVATE:
         wake();
         break;
+    case previewMessage:
+        step();
+        preview_.refresh();
+        return 0;
     case WM_TIMER:
         if (w == scanTimer) {
             group_.scan();
@@ -472,6 +504,7 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         }
         break;
     case WM_DESTROY:
+        preview_.hide();
         observer_.stop();
         KillTimer(window_, tickTimer);
         KillTimer(window_, scanTimer);
