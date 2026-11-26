@@ -44,11 +44,11 @@
 
 检查点：TC-04、TC-10 至 TC-12、TC-16 至 TC-21。确认正常退出和强制结束 Sidebar 后，原编辑器及未保存文本仍可访问。
 
-## M5：验收、性能和便携发布
+## M5：验收、性能和本地交付
 
 运行全部单元与 Windows 集成测试，再使用真实 Notepad4 按验收表逐项检查。记录性能口径；验证 20 个编辑窗口的空闲、切换和事件压力。没有第二块屏幕时，不把混合 DPI 多屏标成通过。
 
-在 `docs/VALIDATION.md` 填写实际结果，补齐 README 构建/运行命令和已知限制。生成本地 `dist/Notepad4Sidebar-win-x64.zip`，包含 Release EXE、必要资源、简明说明及适用许可声明，不捆绑 Notepad4。
+在 `docs/VALIDATION.md` 填写实际结果，补齐 README 构建/运行命令和已知限制。默认交付 Release EXE。仅在用户明确要求 ZIP 时，通过 `scripts/package.ps1` 生成 `dist/Notepad4Sidebar-win-x64.zip`，内含 Release EXE、说明及适用许可声明，不捆绑 Notepad4。
 
 检查点：所有可执行的 P0 场景有真实结论。硬件或权限缺失的场景标注未执行，并在交付中列明。不发布虚假的全通过结论，不自动推送 Release。
 

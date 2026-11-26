@@ -8,7 +8,8 @@ if (-not (Test-Path -LiteralPath $report -PathType Leaf)) { throw 'The validatio
 New-Item -ItemType Directory -Path $dist -Force | Out-Null
 $outExe = Join-Path $dist 'Notepad4Sidebar.exe'
 Copy-Item -LiteralPath $exe -Destination $outExe -Force
-$files = @($outExe, (Join-Path $root 'README.md'), (Join-Path $root 'NOTICE.txt'), (Join-Path $root 'docs'))
+$files = @($outExe, (Join-Path $root 'README.md'), (Join-Path $root 'NOTICE.txt'), (Join-Path $root 'docs'),
+          (Join-Path $root 'third_party\md4c\LICENSE.md'))
 $zip = Join-Path $dist 'Notepad4Sidebar-win-x64.zip'
 Compress-Archive -LiteralPath $files -DestinationPath $zip -Force
 Get-FileHash -LiteralPath $outExe, $zip -Algorithm SHA256

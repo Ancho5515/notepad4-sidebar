@@ -20,6 +20,15 @@ int main() {
         expect(panes.editor == Rect{-1920 + px, -80, -40, 1000}, "editor fills remaining work area");
     }
 
+    const Rect editArea{-1499, -80, -40, 1000};
+    const auto preview = splitPreview(editArea, 144);
+    expect(preview && preview->editor == Rect{-1499, -80, -770, 1000} &&
+           preview->preview == Rect{-770, -80, -40, 1000}, "preview splits an odd physical width exactly on a negative screen");
+    expect(restoreEditorWidth(preview->editor, editArea.width()) == editArea, "dragging the half-width editor keeps the full floating width");
+    expect(restoreEditorWidth({-1499, -80, -615, 1000}, editArea.width()) == Rect{-1499, -80, 270, 1000},
+           "resizing the split editor updates the stored full editing width");
+    expect(!splitPreview({0, 0, 680, 400}, 144), "avoid dividing an editor area too narrow for two panes");
+
     const auto narrow = splitLayout({0, 0, 380, 400}, std::nullopt, 360, 96);
     expect(narrow.sidebar.width() == 140 && narrow.editor.width() == 240, "shrink sidebar before editor");
     const auto tiny = splitLayout({0, 0, 100, 100}, std::nullopt, 200, 192);

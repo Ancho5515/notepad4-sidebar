@@ -1,0 +1,40 @@
+#include "markdown.h"
+
+#include <cstdlib>
+#include <iostream>
+
+using namespace sidebar;
+
+void check(bool pass, const char* message) {
+    if (pass) return;
+    std::cerr << message << '\n';
+    std::exit(1);
+}
+
+int main() {
+    check(markdownDocument(L"* README.MD [D:\\docs [版本]] - Notepad4") == L"README.MD [D:\\docs [版本]]",
+          "mixed-case extension and directory survive the editor's dirty marker");
+    check(markdownDocument(L"D:\\docs\\notes.md (只读文件) - Notepad4") == L"D:\\docs\\notes.md",
+          "full-path caption with the read-only suffix");
+    check(markdownDocument(L"draft.md - test.md - Notepad4") == L"draft.md - test.md", "use the final app suffix");
+    check(markdownDocument(L"fake.md.txt [C:\\docs\\other.md] - Notepad4").empty() &&
+          markdownDocument(L"fake.txt [C:\\docs.md] - Notepad4").empty() &&
+          markdownDocument(L"未命名 - Notepad4").empty(), "only the document's actual extension enables a preview");
+
+    const auto rtf = renderMarkdown(L"# 一级 😀\r\n\r\n**bold** and *italic* &amp; &#x6211;\n\n"
+                                    L"5. [x] done\n6. next\n\n> quote\n\n| a | b |\n| - | - |\n| values | 2 |\n\n"
+                                    L"```txt\n\\field {literal}\n```\n\n"
+                                    L"[link](https://example.invalid) ![diagram](file:///never-load.png)\n\n"
+                                    L"<script>do not execute</script>", 400);
+    const auto has = [&](std::string_view needle) { return rtf.find(needle) != std::string::npos; };
+    check(rtf.starts_with("{\\rtf1") && has("\\fs44") && has("\\u19968?") &&
+          has("\\u-10179?\\u-8704?"), "styled headings preserve CJK and surrogate pairs");
+    check(has("{\\b bold}") && has("{\\i italic}") && has(" & \\u25105?"), "inline styles and decoded entities");
+    check(has("5. \\u9745?") && has("6. next") && has("quote") && has("\\trowd") && has("\\cellx"),
+          "render task lists, quotes and tables");
+    check(has("\\\\field \\{literal\\}") && !has("{\\field"),
+          "RTF control syntax from the editor stays literal");
+    check(has("link") && has("diagram") && !has("example.invalid") &&
+          !has("never-load.png") && has("<script>do not execute</script>"),
+          "HTML stays literal and external destinations are omitted");
+}

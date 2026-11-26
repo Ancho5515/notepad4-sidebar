@@ -1,4 +1,5 @@
 #include "win32_backend.h"
+#include "markdown.h"
 
 #include <dwmapi.h>
 #include <shellscalingapi.h>
@@ -166,6 +167,46 @@ std::wstring Win32Backend::title(const WindowId& id) const {
     wchar_t caption[2048]{};
     GetWindowTextW(id.hwnd, caption, static_cast<int>(std::size(caption)));
     return caption;
+}
+
+MarkdownText Win32Backend::markdownText(const MarkdownSource& source, std::stop_token canceled) const {
+    const auto& main = source.window;
+    const auto current = [&] {
+        if (canceled.stop_requested() || GetForegroundWindow() != main.hwnd || !IsWindowEnabled(main.hwnd) || menuOpen(main.hwnd))
+            return false;
+        const auto caption = title(main);
+        return !source.document.empty() && markdownDocument(caption) == source.document;
+    };
+    if (!current()) return {TextStatus::Skipped, {}};
+    const HWND editor = FindWindowExW(main.hwnd, nullptr, L"Scintilla", nullptr);
+    const auto childMatches = [&] {
+        DWORD pid{};
+        wchar_t cls[32]{};
+        return editor && GetWindowThreadProcessId(editor, &pid) == main.thread && pid == main.pid &&
+               GetAncestor(editor, GA_PARENT) == main.hwnd && IsWindowUnicode(editor) &&
+               GetClassNameW(editor, cls, static_cast<int>(std::size(cls))) && std::wstring_view(cls) == L"Scintilla";
+    };
+    if (!childMatches() || IsHungAppWindow(main.hwnd)) return {TextStatus::Unavailable, {}};
+
+    constexpr UINT flags = SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT;
+    constexpr UINT sciGetLength = 2006; // Document length in bytes. Scalar reply only.
+    DWORD_PTR byteCount{};
+    if (canceled.stop_requested()) return {TextStatus::Skipped, {}};
+    if (!SendMessageTimeoutW(editor, sciGetLength, 0, 0, flags, 75, &byteCount)) return {TextStatus::Unavailable, {}};
+    if (byteCount > markdownByteLimit) return {TextStatus::TooLarge, {}};
+    if (!current() || !childMatches()) return {TextStatus::Skipped, {}};
+
+    // Room for characters inserted between the two messages and for the terminator.
+    std::wstring text(std::min<std::size_t>(byteCount + 257, markdownByteLimit + 2), L'\0');
+    DWORD_PTR chars{};
+    if (canceled.stop_requested()) return {TextStatus::Skipped, {}};
+    if (!SendMessageTimeoutW(editor, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()), flags, 75, &chars))
+        return {TextStatus::Unavailable, {}};
+    if (!current() || !childMatches() || chars >= text.size() - 1) return {TextStatus::Skipped, {}};
+    if (chars > markdownByteLimit) return {TextStatus::TooLarge, {}};
+    text.resize(chars);
+    if (text.find(L'\0') != text.npos) return {TextStatus::Unavailable, {}};
+    return {TextStatus::Ready, std::move(text)};
 }
 
 HWND Win32Backend::rootOwner(HWND window) const { return window ? GetAncestor(window, GA_ROOTOWNER) : nullptr; }

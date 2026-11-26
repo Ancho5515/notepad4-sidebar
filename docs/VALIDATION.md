@@ -86,3 +86,30 @@ Debug 和 Release 构建成功，两个配置的 CTest 各通过 2 项。纯逻�
 | 100 次点击到编辑区获得实际焦点且标签高亮 | P50 63 ms，P95 78 ms，最大 79 ms | P95 ≤ 250 ms |
 
 空闲 CPU 按 60 秒内各进程用户态和内核态时间增量计算，并归一到一个逻辑核心。内存为窗口稳定后的进程私有提交量。录屏与空闲测量分开，短片用于观察窗口行为，稳定耗时由测试时钟记录。
+
+## Markdown 实时预览（FR-17）
+
+2026-11-26 在同一 Windows 11 x64 环境和原版 Notepad4 v26.10r6392 上验收，主屏为 150%。Release 的纯逻辑、Markdown 渲染和 Win32 宿主测试均通过。真实桌面使用隔离的可执行文件副本及测试文档。命令与记录如下。
+
+```powershell
+pwsh -NoProfile -File scripts/build.ps1 -Configuration Release
+pwsh -NoProfile -File scripts/test.ps1 -Configuration Release -Interactive
+pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -Markdown -Performance
+```
+
+| 编号 | 结果 | 验收范围 |
+| --- | --- | --- |
+| TC-26 | 通过 | 默认未勾选。真实点击后，`.MD` 文件等宽分栏，中文标题、emoji、粗体和表格可读，焦点回到原 Scintilla 编辑区。 |
+| TC-27 | 通过 | 连续 20 次未保存编辑均反映在预览控件，测试源文件保持原内容。原生查找对话框前台时隐藏预览，关闭后继续更新。 |
+| TC-28 | 通过 | 切换纯文本、取消勾选或关闭最后一个 Markdown 窗口都恢复全宽。整组最大化、还原和最小化后立即恢复保留分栏行为。 |
+| TC-29 | 通过 | 160 KiB 文档连续编辑、20 次快速交替切换和 320 KiB 超限提示通过。 |
+
+| 采样 | 结果 |
+| --- | --- |
+| 普通 Markdown，20 次输入 | P50 203 ms，P95 218 ms，最大 219 ms |
+| 160 KiB Markdown，6 次输入 | P50 313 ms，P95 359 ms，最大 359 ms |
+| 160 KiB Markdown，前台空闲 20.015 秒 | Sidebar 平均占单个逻辑核心的 0.234%，进程私有内存 4.99 MiB；勾选前为 2.31 MiB |
+
+延迟从发送桌面输入到读取到预览控件中的新文字且确认原编辑区焦点为止。记录位于 `build/validation/20261126-160524-37112/results.txt`。负坐标、分栏宽度不足及奇数像素分栏有单测覆盖。Markdown 预览跨屏和其他 Notepad4 版本尚未执行真实验收。
+
+同一 Release 还通过了原有窗口操作和另存为回归。分别见 `build/validation/20261126-160633-15724/results.txt` 与 `build/validation/20261126-160714-33344/results.txt`。另存为改变文件名和目录时，原生标题变化到标签更新分别用时 47 ms 和 16 ms。

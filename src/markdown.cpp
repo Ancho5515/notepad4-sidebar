@@ -1,0 +1,245 @@
+#include "markdown.h"
+
+#include <md4c.h>
+extern "C" {
+#include <entity.h>
+}
+
+#include <algorithm>
+#include <charconv>
+#include <vector>
+
+namespace sidebar {
+
+std::wstring_view markdownDocument(std::wstring_view caption) {
+    constexpr std::wstring_view app = L" - Notepad4";
+    if (!caption.ends_with(app)) return {};
+    caption.remove_suffix(app.size());
+    if (caption.starts_with(L"* ")) caption.remove_prefix(2);
+    for (const std::wstring_view mark : {L" (只读文件)", L" (只读模式)", L" (Read Only File)", L" (Read Only Mode)"}) {
+        if (caption.ends_with(mark)) {
+            caption.remove_suffix(mark.size());
+            break;
+        }
+    }
+    auto file = caption;
+    if (caption.ends_with(L"]")) {
+        for (auto i = caption.find(L" ["); i != caption.npos; i = caption.find(L" [", i + 2)) {
+            const auto directory = caption.substr(i + 2);
+            if (directory.starts_with(L"\\\\") || (directory.size() >= 4 && directory.substr(1, 2) == L":\\")) {
+                file = caption.substr(0, i);
+                break;
+            }
+        }
+    }
+    if (file.size() >= 3 && file[file.size() - 3] == L'.' &&
+        (file[file.size() - 2] == L'm' || file[file.size() - 2] == L'M') &&
+        (file.back() == L'd' || file.back() == L'D')) return caption;
+    return {};
+}
+
+namespace {
+
+struct Rtf {
+    std::string out = "{\\rtf1\\ansi\\uc1\\deff0"
+                      "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}"
+                      "{\\colortbl;\\red28\\green35\\blue46;\\red0\\green91\\blue163;"
+                      "\\red85\\green95\\blue108;\\red238\\green242\\blue247;}\n";
+    struct List { bool ordered; unsigned next; };
+    std::vector<List> lists;
+    unsigned quotes = 0, columns = 0, paragraphs = 0;
+    int tableWidth;
+    bool paragraph = false, opensWithBullet = false;
+
+    explicit Rtf(int widthDip) : tableWidth(std::clamp(widthDip - 36, 160, 4000) * 15) {}
+
+    bool tooComplex() const { return out.size() > 2 * 1024 * 1024 || paragraphs > 6000 || columns > 32; }
+
+    void codeUnit(unsigned unit) {
+        out += "\\u";
+        out += std::to_string(unit > 32767 ? static_cast<int>(unit) - 65536 : static_cast<int>(unit));
+        out += '?';
+    }
+
+    void literal(std::wstring_view text) {
+        for (const wchar_t c : text) {
+            switch (c) {
+            case L'\\': case L'{': case L'}': out += '\\'; out += static_cast<char>(c); break;
+            case L'\n': out += "\\line "; break;
+            case L'\t': out += "\\tab "; break;
+            case L'\r': break;
+            default:
+                if (c >= 32 && c < 127) out += static_cast<char>(c);
+                else if (c >= 127) codeUnit(c);
+                break;
+            }
+        }
+    }
+
+    void codePoint(unsigned value) {
+        if (!value || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) value = 0xfffd;
+        if (value <= 0xffff) {
+            const auto unit = static_cast<wchar_t>(value);
+            literal({&unit, 1});
+        }
+        else {
+            value -= 0x10000;
+            codeUnit(0xd800 + (value >> 10));
+            codeUnit(0xdc00 + (value & 0x3ff));
+        }
+    }
+
+    void entity(std::wstring_view text) {
+        char name[40];
+        if (text.size() >= sizeof(name)) return literal(text);
+        for (std::size_t i = 0; i < text.size(); ++i) name[i] = static_cast<char>(text[i]);
+        if (text.starts_with(L"&#")) {
+            const bool hex = text[2] == L'x' || text[2] == L'X';
+            unsigned value{};
+            const char* const end = name + text.size() - 1;
+            const auto [after, error] = std::from_chars(name + (hex ? 3 : 2), end, value, hex ? 16 : 10);
+            if (error == std::errc{} && after == end) return codePoint(value);
+        } else if (const auto match = entity_lookup(name, text.size())) {
+            codePoint(match->codepoints[0]);
+            if (match->codepoints[1]) codePoint(match->codepoints[1]);
+            return;
+        }
+        literal(text);
+    }
+
+    void finishParagraph() {
+        if (paragraph) out += "\\par\n";
+        paragraph = opensWithBullet = false;
+    }
+
+    void startParagraph() {
+        finishParagraph();
+        ++paragraphs;
+        paragraph = true;
+        out += "\\pard\\sa150\\f0\\fs22\\b0\\i0\\cf";
+        out += quotes ? "3" : "1";
+        out += "\\li" + std::to_string(360 * std::min<std::size_t>(lists.size() + quotes, 8)) + ' ';
+    }
+
+    void startRow() {
+        out += "{\\trowd\\trgaph60\\trleft0";
+        for (unsigned c = 1; c <= columns; ++c) {
+            out += "\\clbrdrb\\brdrs\\brdrw8\\brdrcf3\\cellx";
+            out += std::to_string(tableWidth * static_cast<int>(c) / static_cast<int>(columns));
+        }
+        out += '\n';
+    }
+
+    void enter(MD_BLOCKTYPE type, const void* detail) {
+        switch (type) {
+        case MD_BLOCK_QUOTE: finishParagraph(); ++quotes; break;
+        case MD_BLOCK_UL: finishParagraph(); lists.push_back({false, 0}); break;
+        case MD_BLOCK_OL: finishParagraph(); lists.push_back({true, static_cast<const MD_BLOCK_OL_DETAIL*>(detail)->start}); break;
+        case MD_BLOCK_LI: {
+            startParagraph();
+            auto& list = lists.back();
+            const auto& item = *static_cast<const MD_BLOCK_LI_DETAIL*>(detail);
+            out += "\\fi-240 ";
+            if (list.ordered) out += std::to_string(list.next++) + '.';
+            if (list.ordered && item.is_task) out += ' ';
+            if (item.is_task) codeUnit(item.task_mark == L' ' ? 9744u : 9745u);
+            else if (!list.ordered) codeUnit(8226);
+            out += ' ';
+            opensWithBullet = true;
+            break;
+        }
+        case MD_BLOCK_P:
+            if (!opensWithBullet) startParagraph();
+            opensWithBullet = false;
+            break;
+        case MD_BLOCK_H: {
+            startParagraph();
+            constexpr int headingSizes[] = {44, 36, 30, 26, 24, 22};
+            out += "\\sb140\\keepn\\b\\fs" + std::to_string(headingSizes[static_cast<const MD_BLOCK_H_DETAIL*>(detail)->level - 1]) + ' ';
+            break;
+        }
+        case MD_BLOCK_CODE: startParagraph(); out += "\\f1\\fs20\\highlight4 "; break;
+        case MD_BLOCK_HR: startParagraph(); out += "\\brdrb\\brdrs\\brdrw12\\brdrcf3 "; finishParagraph(); break;
+        case MD_BLOCK_TABLE: finishParagraph(); columns = static_cast<const MD_BLOCK_TABLE_DETAIL*>(detail)->col_count; break;
+        case MD_BLOCK_TR: ++paragraphs; startRow(); break;
+        case MD_BLOCK_TH: case MD_BLOCK_TD: {
+            const auto alignment = static_cast<const MD_BLOCK_TD_DETAIL*>(detail)->align;
+            out += "\\pard\\intbl\\f0\\fs20\\cf1";
+            if (alignment == MD_ALIGN_CENTER) out += "\\qc";
+            if (alignment == MD_ALIGN_RIGHT) out += "\\qr";
+            out += type == MD_BLOCK_TH ? "\\b " : "\\b0 ";
+            break;
+        }
+        default: break;
+        }
+    }
+
+    void leave(MD_BLOCKTYPE type) {
+        switch (type) {
+        case MD_BLOCK_QUOTE: finishParagraph(); --quotes; break;
+        case MD_BLOCK_UL: case MD_BLOCK_OL: finishParagraph(); lists.pop_back(); break;
+        case MD_BLOCK_P: case MD_BLOCK_H: case MD_BLOCK_LI: finishParagraph(); break;
+        case MD_BLOCK_CODE: out += "\\highlight0 "; finishParagraph(); break;
+        case MD_BLOCK_TH: case MD_BLOCK_TD: out += "\\cell "; break;
+        case MD_BLOCK_TR: out += "\\row}\n"; break;
+        case MD_BLOCK_TABLE: columns = 0; out += "\\pard\\par\n"; break;
+        default: break;
+        }
+    }
+
+    void span(MD_SPANTYPE type) {
+        switch (type) {
+        case MD_SPAN_EM: out += "{\\i "; break;
+        case MD_SPAN_STRONG: out += "{\\b "; break;
+        case MD_SPAN_CODE: out += "{\\f1\\highlight4 "; break;
+        case MD_SPAN_DEL: out += "{\\strike "; break;
+        case MD_SPAN_A: out += "{\\ul\\cf2 "; break;
+        case MD_SPAN_IMG: out += "{\\i\\cf3 ["; break;
+        default: out += '{'; break;
+        }
+    }
+
+    void text(MD_TEXTTYPE type, std::wstring_view text) {
+        switch (type) {
+        case MD_TEXT_SOFTBR: out += ' '; break;
+        case MD_TEXT_BR: out += "\\line "; break;
+        case MD_TEXT_NULLCHAR: codeUnit(0xfffd); break;
+        case MD_TEXT_ENTITY: entity(text); break;
+        default: literal(text); break;
+        }
+    }
+};
+
+template<class Operation> int emit(void* state, Operation operation) noexcept {
+    auto& rtf = *static_cast<Rtf*>(state);
+    try {
+        operation(rtf);
+        return rtf.tooComplex() ? 1 : 0;
+    } catch (const std::bad_alloc&) {
+        return 1;
+    }
+}
+
+} // namespace
+
+std::string renderMarkdown(std::wstring_view text, int widthDip) {
+    if (text.size() > markdownByteLimit) return {};
+    Rtf rtf(widthDip);
+    const MD_PARSER parser{
+        0, MD_DIALECT_GITHUB | MD_FLAG_NOHTML,
+        [](MD_BLOCKTYPE type, void* detail, void* state) { return emit(state, [&](Rtf& r) { r.enter(type, detail); }); },
+        [](MD_BLOCKTYPE type, void*, void* state) { return emit(state, [&](Rtf& r) { r.leave(type); }); },
+        [](MD_SPANTYPE type, void*, void* state) { return emit(state, [&](Rtf& r) { r.span(type); }); },
+        [](MD_SPANTYPE type, void*, void* state) {
+            return emit(state, [&](Rtf& r) { r.out += type == MD_SPAN_IMG ? "]}" : "}"; });
+        },
+        [](MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* state) {
+            return emit(state, [&](Rtf& r) { r.text(type, {text, size}); });
+        }, nullptr, nullptr
+    };
+    if (md_parse(text.empty() ? L"" : text.data(), static_cast<MD_SIZE>(text.size()), &parser, &rtf) != 0) return {};
+    rtf.out += '}';
+    return std::move(rtf.out);
+}
+
+} // namespace sidebar
