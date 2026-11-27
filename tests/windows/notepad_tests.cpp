@@ -1,10 +1,12 @@
-#include "win32_backend.h"
+#include "desktop_checks.h"
 #include "clip.h"
+#include "theme.h"
 
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <oleacc.h>
 #include <psapi.h>
+#include <shellapi.h>
 #include <windowsx.h>
 
 #include <filesystem>
@@ -159,6 +161,11 @@ Rect frame(HWND window) {
 
 POINT center(Rect r) { return {r.left + r.width() / 2, r.top + r.height() / 2}; }
 
+Rect bounds(HWND window) {
+    RECT rect{};
+    return window && GetWindowRect(window, &rect) ? fromWin(rect) : Rect{};
+}
+
 void showRect(const char* label, Rect r) {
     std::cout << label << ' ' << r.left << ',' << r.top << ',' << r.right << ',' << r.bottom << std::endl;
 }
@@ -192,6 +199,19 @@ bool click(HWND target, POINT point, unsigned count = 1) {
         Sleep(18);
     }
     return true;
+}
+
+bool clickLink(HWND target, POINT point, bool right, bool ctrl) {
+    if (WindowFromPoint(point) != target || !movePointer(point)) return false;
+    INPUT control{};
+    control.type = INPUT_KEYBOARD;
+    control.ki.wVk = VK_CONTROL;
+    if (ctrl && SendInput(1, &control, sizeof(control)) != 1) return false;
+    const bool down = mouseButton(right ? MOUSEEVENTF_RIGHTDOWN : MOUSEEVENTF_LEFTDOWN);
+    const bool up = mouseButton(right ? MOUSEEVENTF_RIGHTUP : MOUSEEVENTF_LEFTUP);
+    control.ki.dwFlags = KEYEVENTF_KEYUP;
+    const bool released = !ctrl || SendInput(1, &control, sizeof(control)) == 1;
+    return down && up && released;
 }
 
 bool drag(HWND target, POINT start, POINT end) {
@@ -327,6 +347,43 @@ bool filenameEditFocused(HWND dialog) {
            GetClassNameW(info.hwndFocus, cls, static_cast<int>(std::size(cls))) && std::wstring_view(cls) == L"Edit";
 }
 
+std::wstring saveTo(const Win32Backend& backend, const WindowId& editor, HWND list, const fs::path& file,
+                    std::string_view content, const char* scenario) {
+    fs::create_directories(file.parent_path());
+    const auto before = backend.title(editor);
+    const auto rebar = FindWindowExW(editor.hwnd, nullptr, REBARCLASSNAMEW, nullptr);
+    const auto toolbar = rebar ? FindWindowExW(rebar, nullptr, TOOLBARCLASSNAMEW, nullptr) : nullptr;
+    require(toolbar != nullptr, "find Notepad4 toolbar");
+    const auto toolbarButtons = rows(toolbar);
+    const auto save = std::ranges::find_if(toolbarButtons, [](const Row& row) {
+        return row.title.find(L"另存为") != std::wstring::npos || row.title.find(L"Save As") != std::wstring::npos;
+    });
+    require(save != toolbarButtons.end() && click(toolbar, save->point), "click native Save As toolbar button");
+    HWND dialog{};
+    require(until([&] { dialog = backend.popup(editor); return dialog && filenameEditFocused(dialog); }),
+            "native Save As has an active filename field and is owned by the editor");
+    require(listQuery(list, LVM_GETITEMCOUNT) == 2, "Save As dialog does not add a tab");
+    require(key(dialog, 'A', VK_CONTROL) && filenameEditFocused(dialog) && injectText(file.native()),
+            "type the dedicated output path into the owned Save As dialog");
+    const auto confirm = GetTickCount64();
+    require(key(dialog, VK_RETURN), "confirm the isolated test Save As");
+    std::wstring after;
+    std::uint64_t changed = 0;
+    require(until([&] {
+        after = backend.title(editor);
+        if (!changed && after != before) changed = GetTickCount64();
+        if (IsWindow(dialog) || after == before || !fileContains(file, content) || listQuery(list, LVM_GETITEMCOUNT) != 2) return false;
+        const auto visible = rows(list);
+        return std::ranges::find(visible, after, &Row::title) != visible.end() &&
+               std::ranges::find(visible, before, &Row::title) == visible.end();
+    }, 3500), "file is saved and the same sidebar row uses the new native caption");
+    require(backend.matches(editor), "Save As keeps the same editor identity");
+    const auto confirmed = GetTickCount64();
+    std::cout << scenario << " confirm_to_tab_ms=" << confirmed - confirm
+              << " native_title_to_tab_ms=" << confirmed - changed << std::endl;
+    return after;
+}
+
 POINT captionPoint(HWND window, LRESULT hit) {
     RECT r{};
     GetWindowRect(window, &r);
@@ -337,6 +394,14 @@ POINT captionPoint(HWND window, LRESULT hit) {
     const LONG y = r.top + (buttons.top + buttons.bottom) / 2;
     if (hit == HTMAXBUTTON) return {r.left + (buttons.left + buttons.right) / 2, y};
     return {r.left + pixels(100, dpi), y};
+}
+
+bool returnToEditor(const WindowId& editor) {
+    if (editorFocused(editor)) return true;
+    if (click(editor.hwnd, captionPoint(editor.hwnd, HTCAPTION)) && until([&] { return editorFocused(editor); }, 600)) return true;
+    // The browser can cover the entire editor after opening the loopback page.
+    const auto foreground = GetForegroundWindow();
+    return foreground && key(foreground, VK_TAB, VK_MENU) && until([&] { return editorFocused(editor); }, 1800);
 }
 
 std::uint64_t processTime(HANDLE process) {
@@ -360,16 +425,139 @@ void summarize(const char* label, std::vector<std::uint64_t> ms) {
               << "ms max=" << ms.back() << "ms" << std::endl;
 }
 
+void verifyTray(Fixtures& fixtures, const Win32Backend& backend, const fs::path& sidebar, const fs::path& editor,
+                const fs::path& host, const fs::path& runDir) {
+    const auto backdrop = awaitWindow(L"SidebarFixture", fixtures.start(host, L"Sidebar Startup Fixture").id);
+    const auto focusBackdrop = [&] {
+        if (GetForegroundWindow() == backdrop) return true;
+        if (!SetWindowPos(backdrop, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)) return false;
+        const bool focused = until([&] { return IsWindowVisible(backdrop) && click(backdrop, center(frame(backdrop))); }, 800) &&
+            until([&] { return GetForegroundWindow() == backdrop; }, 500);
+        SetWindowPos(backdrop, HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        return focused;
+    };
+    if (!focusBackdrop()) {
+        std::cout << "Bring Sidebar Startup Fixture to the foreground." << std::endl;
+        require(until([&] { return GetForegroundWindow() == backdrop; }, 20000), "startup fixture has foreground");
+    }
+    const auto child = fixtures.start(sidebar, L"--portable --editor " + quote(editor));
+    const auto panel = awaitWindow(sideClass, child.id);
+    const NOTIFYICONIDENTIFIER icon{sizeof(icon), panel, 1, {}};
+    RECT trayRect{};
+    require(until([&] { return SUCCEEDED(Shell_NotifyIconGetRect(&icon, &trayRect)); }), "Shell registers the notification area icon");
+    require(!until([&] { return IsWindowVisible(panel) || GetForegroundWindow() != backdrop; }, 450),
+            "standby launch keeps the sidebar hidden and the existing foreground untouched");
+    const auto duplicate = fixtures.start(sidebar, L"--portable");
+    require(WaitForSingleObject(duplicate.handle, 1800) == WAIT_OBJECT_0 && !IsWindowVisible(panel),
+            "a second background launch remains silent");
+    require(listQuery(backdrop, WM_APP + 13, child.id) != 0, "foreground fixture authorizes explicit sidebar activation");
+    const auto reveal = fixtures.start(sidebar, L"--show");
+    require(WaitForSingleObject(reveal.handle, 1800) == WAIT_OBJECT_0 && until([&] { return IsWindowVisible(panel); }),
+            "explicit launch shows the existing instance");
+    require(focusBackdrop() && until([&] { return !IsWindowVisible(panel); }),
+            "sidebar returns to standby when an unrelated app has focus");
+    const auto file = document(runDir / L"docs", L"tray-editor.txt", "tray startup\r\n");
+    const auto app = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(file), true).id);
+    if (GetForegroundWindow() == backdrop && listQuery(backdrop, WM_APP + 13, GetCurrentProcessId())) SetForegroundWindow(app.id.hwnd);
+    require(until([&] { return editorFocused(app.id) && IsWindowVisible(panel) &&
+                               listQuery(GetDlgItem(panel, listControl), LVM_GETITEMCOUNT) == 1; }, 4500),
+            "already running sidebar discovers the later Notepad4 window and shows without taking focus");
+    PostMessageW(panel, WM_CLOSE, 0, 0);
+    require(until([&] { return !IsWindow(panel); }) && IsWindow(app.id.hwnd), "tray app exits without closing Notepad4");
+    PostMessageW(app.id.hwnd, WM_CLOSE, 0, 0);
+    PostMessageW(backdrop, WM_CLOSE, 0, 0);
+    require(until([&] { return !IsWindow(app.id.hwnd) && !IsWindow(backdrop); }), "close the isolated standby fixtures");
+    passed("TC-30 real Shell notification icon, silent launch, explicit reveal and late Notepad4 discovery");
+}
+
+std::vector<POINT> verifyColors(HWND panel, HWND list, HWND preview, const WindowId& editor, Appearance appearance,
+                                std::wstring_view title, const fs::path& evidence) {
+    require(editorFocused(editor), "theme validation targets the foreground test editor");
+    const auto selected = findRow(list, title).point;
+    const auto unselected = findRow(list, L"sidebar-alpha").point;
+    const int pad = pixels(6, GetDpiForWindow(panel));
+    const auto row = [&](POINT p) { const auto r = bounds(list); return Rect{r.left + 3, p.y - pad, r.right - 4, p.y + pad}; };
+    const auto sideTitle = bounds(FindWindowExW(panel, nullptr, L"Static", L"Notepad4 Sidebar"));
+    const auto checkbox = bounds(GetDlgItem(panel, markdownControl));
+    const auto header = bounds(FindWindowExW(preview, nullptr, L"Static", nullptr));
+    const auto richEdit = FindWindowExW(preview, nullptr, L"RICHEDIT50W", nullptr);
+    const auto content = bounds(richEdit);
+    const auto panelBounds = bounds(panel), previewBounds = bounds(preview);
+    const Rect image{panelBounds.left, panelBounds.top, previewBounds.right, previewBounds.bottom};
+    const auto colors = palette(appearance);
+    const auto canvas = colors.canvas.value(), foreground = colors.text.value(), hyperlink = colors.link.value();
+    const auto code = colors.code.value(), quoteColor = colors.secondary.value(), surface = colors.surface.value();
+    const auto selection = colors.selection.value();
+    std::vector<POINT> links;
+    ScreenPixels screen;
+    const bool painted = until([&] {
+        if (!editorFocused(editor) || !IsWindowVisible(panel) || !IsWindowVisible(preview) ||
+            content.width() <= 0 || content.height() <= 0) return false;
+        if (listQuery(list, LVM_GETTEXTCOLOR) != foreground || listQuery(list, LVM_GETBKCOLOR) != canvas) return false;
+        screen = capture(image);
+        const auto paragraph = capture(content);
+        const auto main = paragraph.textLines(foreground);
+        const auto codeLines = paragraph.textLines(code);
+        links = paragraph.textLines(hyperlink);
+        if (main.size() < 3 || codeLines.empty() || links.size() != 2) return false;
+        const Rect codeRow{content.left, codeLines.front().y, content.right, codeLines.front().y + pixels(16, GetDpiForWindow(richEdit))};
+        return screen.count(sideTitle, foreground) >= 5 && screen.count(sideTitle, surface) >= 100 &&
+               screen.count(checkbox, foreground) >= 5 &&
+               (screen.count(checkbox, surface) >= 100 || screen.count(checkbox, selection) >= 100) &&
+               screen.count(row(selected), foreground) >= 5 && screen.count(row(selected), selection) >= 100 &&
+               screen.count(row(unselected), foreground) >= 5 && screen.count(row(unselected), canvas) >= 100 &&
+               screen.count(header, foreground) >= 5 && screen.count(header, surface) >= 100 &&
+               screen.count(content, quoteColor) >= 5 && screen.count(content, canvas) >= 100 &&
+               screen.count(codeRow, foreground) >= 5 && screen.count(codeRow, code) >= 20;
+    }, 3300);
+    if (!screen.bgr.empty()) {
+        require(screen.save(evidence), "save the test group only as evidence");
+        if (!painted) {
+            std::cout << "pixels title=" << screen.count(sideTitle, foreground) << " checkbox=" << screen.count(checkbox, foreground)
+                      << " selected=" << screen.count(row(selected), selection) << "/" << screen.count(row(selected), foreground)
+                      << " normal=" << screen.count(row(unselected), foreground) << " header=" << screen.count(header, foreground)
+                      << " preview=" << screen.count(content, foreground) << " code=" << screen.count(content, code)
+                      << " quote=" << screen.count(content, quoteColor) << " link=" << screen.count(content, hyperlink)
+                      << " link_lines=" << links.size() << std::endl;
+        }
+    }
+    require(painted, "desktop shows the actual paired text and background colors for all checked controls and Markdown styles");
+    const double minimum = std::min({contrast(foreground, surface), contrast(foreground, canvas), contrast(foreground, selection),
+                                     contrast(quoteColor, canvas), contrast(foreground, code), contrast(hyperlink, canvas)});
+    require(minimum >= 4.5, "observed text and background colors meet 4.5:1 contrast");
+    std::cout << "TC-31 " << (appearance == Appearance::Dark ? "dark" : "light") << " minimum_contrast=" << minimum << std::endl;
+    return links;
+}
+
 int run(const fs::path& exe, const fs::path& source, const fs::path& host, const fs::path& runDir,
-        bool performance, bool record, bool geometry, bool saveAs, bool markdown) {
+        bool performance, bool record, bool geometry, bool saveAs, bool markdown, bool trayThemeLinks) {
     require(!FindWindowW(sideClass, nullptr), "close any pre-existing Sidebar before validating");
     const auto editor = stage(source, runDir / L"editor", L"Notepad4.exe");
     const auto otherEditor = stage(source, runDir / L"other-editor", L"Notepad4.exe");
     const auto sidebar = stage(exe, runDir / L"sidebar", L"Notepad4Sidebar.exe");
     Fixtures fixtures;
     Win32Backend backend;
+    LoopbackPage web;
+    fs::path localFile;
+    if (trayThemeLinks) {
+        document(editor.parent_path(), L"Notepad4.ini", "[Notepad4]\r\n[Settings]\r\n[Settings2]\r\nShellUseSystemMRU=0\r\n");
+        const auto traySidebar = stage(exe, runDir / L"tray-sidebar", L"Notepad4Sidebar.exe");
+        verifyTray(fixtures, backend, traySidebar, editor, host, runDir);
+        require(web.listen(), "start a loopback-only HTTP fixture");
+        document(editor.parent_path(), L"Notepad4 DarkTheme.ini", "[Global Styles]\r\n"
+                 "Default Code Style=font:$(Code); fore:#D4D4D4; back:#1E1E1E\r\n"
+                 "Default Text Style=font:$(Text); fore:#D4D4D4; back:#1E1E1E\r\n"
+                 "[Markdown]\r\nCode Block=back:#303030; eolfilled\r\n"
+                 "Block Quote=fore:#F6D89C; back:#333B38; eolfilled\r\n");
+        localFile = document(runDir / L"docs", L"链接 目标.txt", "Explorer link fixture\r\n");
+    }
     const auto aFile = document(runDir / L"docs", L"sidebar-alpha.txt", "alpha\r\n");
-    const auto bFile = markdown
+    const auto bFile = trayThemeLinks
+        ? document(runDir / L"docs", L"sidebar-beta.MD", "# 本地标题 😀 HHHHH\r\n\r\n**bold fixture BBBBB**\r\n\r\n"
+                   "> Quote QQQQQ\r\n\r\n```text\r\nCode CCCCC\r\n```\r\n\r\n"
+                   "[Browser website WWWWW](" + web.url() + ")\r\n\r\n"
+                   "[Explorer location EEEEE](./%E9%93%BE%E6%8E%A5%20%E7%9B%AE%E6%A0%87.txt)\r\n")
+        : markdown
         ? document(runDir / L"docs", L"sidebar-beta.MD", "# 本地标题 😀\r\n\r\n**bold fixture**\r\n\r\n| Header | Value |\r\n| --- | --- |\r\n| A | B |\r\n")
         : document(runDir / L"docs", L"sidebar-beta.txt", "beta\r\n");
     const auto outside = awaitEditor(backend, otherEditor, fixtures.start(otherEditor, L"/n", true).id);
@@ -419,7 +607,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
         return GetTickCount64() - start;
     };
 
-    if (markdown) {
+    if (markdown || trayThemeLinks) {
         const auto scintilla = FindWindowExW(b.id.hwnd, nullptr, L"Scintilla", nullptr);
         require(until([&] { return editorFocused(b.id); }) && key(b.id.hwnd, VK_END, VK_CONTROL) && type(b.id, L"未保存探针"),
                 "edit dedicated Markdown fixture in real Notepad4");
@@ -449,6 +637,23 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
         };
         require(checkbox && listQuery(checkbox, BM_GETCHECK) == BST_UNCHECKED && !previewWindow(), "preview opt-in starts off");
         const auto normal = frame(b.id.hwnd);
+        const auto switchStyle = [&](Appearance style) {
+            const UINT command = style == Appearance::Dark ? 40479 : 40478; // Notepad4 v26.10 native View menu.
+            std::uint32_t nativeColor{}, sideColor{};
+            const bool changed = PostMessageW(b.id.hwnd, WM_COMMAND, command, 0) && until([&] {
+                nativeColor = static_cast<std::uint32_t>(listQuery(scintilla, 2482, 0));
+                sideColor = static_cast<std::uint32_t>(listQuery(list, LVM_GETTEXTCOLOR));
+                return editorAppearance(nativeColor) == style && sideColor == palette(style).text.value();
+            }, 2400);
+            if (!changed) std::cout << "theme command=" << command << " native_background=" << std::hex << nativeColor
+                                    << " sidebar_text=" << sideColor << std::dec << " editor_focus=" << editorFocused(b.id) << std::endl;
+            require(changed, "sidebar follows the active Notepad4 style after its native menu command");
+        };
+        if (trayThemeLinks) {
+            switchStyle(Appearance::Dark);
+            require(!previewWindow(), "theme follows with Markdown preview switched off");
+            switchStyle(Appearance::Light);
+        }
         const auto memoryBefore = privateBytes(app.handle);
         const bool opened = button(panel, markdownControl) && until([&] {
             return halfLayout(normal) && editorFocused(b.id) && hasPreviewText(L"本地标题 😀");
@@ -461,6 +666,45 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
             showRect("editor actual", frame(b.id.hwnd));
         }
         require(opened, "opt-in halves the floating layout and returns focus to Scintilla");
+        if (trayThemeLinks) {
+            movePointer(center(frame(b.id.hwnd)));
+            verifyColors(panel, list, previewWindow(), b.id, Appearance::Light, L"sidebar-beta", runDir / L"theme-light.bmp");
+            switchStyle(Appearance::Dark);
+            const auto dark = verifyColors(panel, list, previewWindow(), b.id, Appearance::Dark, L"sidebar-beta", runDir / L"theme-dark.bmp");
+            switchStyle(Appearance::Light);
+            const auto light = verifyColors(panel, list, previewWindow(), b.id, Appearance::Light, L"sidebar-beta", runDir / L"theme-light-return.bmp");
+            passed("TC-31 live light-dark-light across sidebar labels, rows and real Rich Edit typography");
+            const auto content = [&] { return FindWindowExW(previewWindow(), nullptr, L"RICHEDIT50W", nullptr); };
+            require(clickLink(content(), light.front(), false, true) && !until([&] { return web.requested(); }, 420),
+                    "Ctrl+left-click does not open the link");
+            require(clickLink(content(), light.front(), true, false) && !until([&] { return web.requested(); }, 420),
+                    "right-click without Ctrl does not open the link");
+            require(clickLink(content(), light.front(), true, true) && until([&] { return web.requested(); }, 6500),
+                    "Ctrl+right-click opens the test route in the Windows default browser");
+            require(returnToEditor(b.id) &&
+                    until([&] { return editorFocused(b.id) && hasPreviewText(L"Explorer location"); }), "return from browser to the Notepad fixture");
+            switchStyle(Appearance::Dark);
+            require(until([&] { return capture(bounds(content())).textLines(palette(Appearance::Dark).link.value()).size() == 2; }),
+                    "dark preview links are ready for real input");
+            require(!explorerSelected(localFile) && clickLink(content(), dark.back(), true, true) &&
+                    until([&] { return explorerSelected(localFile) != nullptr; }, 5300),
+                    "Explorer selects the exact Unicode file located relative to the current Markdown document");
+            passed("TC-32 Ctrl+right opens the default browser or selects the file in Windows Explorer");
+            require(returnToEditor(b.id),
+                    "return to source editor after Explorer handoff");
+            const auto moved = runDir / L"另存为路径" / L"renamed-preview.md";
+            const auto movedTarget = document(moved.parent_path(), localFile.filename().c_str(), "new relative target\r\n");
+            const auto title = saveTo(backend, b.id, list, moved, "bold fixture", "TC-33 Markdown rename and move");
+            require(title.find(moved.filename().native()) != std::wstring::npos &&
+                    title.find(moved.parent_path().filename().native()) != std::wstring::npos, "updated tab has the new name and directory");
+            clickTab(L"renamed-preview.md", b.id);
+            require(until([&] { return halfLayout(normal) && hasPreviewText(L"Explorer location"); }), "preview resumes for the renamed document");
+            require(!explorerSelected(movedTarget) && clickLink(content(), dark.back(), true, true) &&
+                    until([&] { return explorerSelected(movedTarget) != nullptr; }, 5300),
+                    "after native Save As, the same relative link selects the file in the new directory");
+            passed("TC-33 same editor, new sidebar title and new relative-link base directory after Save As");
+            return 0;
+        }
         auto formatted = previewText();
         require(formatted.find(L"# 本地标题") == std::wstring::npos && formatted.find(L"bold fixture") != std::wstring::npos &&
                 formatted.find(L"**bold fixture**") == std::wstring::npos && formatted.find(L"Header") != std::wstring::npos,
@@ -473,8 +717,13 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
         for (int n = 0; n < 20; ++n) {
             const std::wstring mark = L"live-" + std::to_wstring(n) + L" ";
             const auto started = GetTickCount64();
-            require(type(b.id, mark) && until([&] { return hasPreviewText(mark) && editorFocused(b.id); }, 1300),
-                    "unsaved keyboard edits show in the preview without moving the caret to the renderer");
+            const bool typed = type(b.id, mark);
+            const bool painted = typed && until([&] { return hasPreviewText(mark) && editorFocused(b.id); }, 1300);
+            if (!painted) std::cout << "edit=" << n << " typed=" << typed << " editor_focus=" << editorFocused(b.id)
+                                    << " document_received=" << (controlText(scintilla).find(mark) != std::wstring::npos)
+                                    << " preview_visible=" << (previewWindow() != nullptr)
+                                    << " preview_received=" << hasPreviewText(mark) << std::endl;
+            require(painted, "unsaved keyboard edits show in the preview without moving the caret to the renderer");
             refreshTimes.push_back(GetTickCount64() - started);
         }
         require(!fileContains(bFile, "live-19"), "rendered text remains unsaved on disk");
@@ -540,6 +789,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
                 "rapid tab changes discard stale previews");
 
         if (performance) {
+            Sleep(1100); // Let canceled preview requests settle before the steady-state sample.
             const auto wallStart = GetTickCount64();
             const auto cpuStart = processTime(app.handle);
             Sleep(20000);
@@ -574,49 +824,13 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     }
 
     if (saveAs) {
-        const auto rebar = FindWindowExW(b.id.hwnd, nullptr, REBARCLASSNAMEW, nullptr);
-        const auto toolbar = rebar ? FindWindowExW(rebar, nullptr, TOOLBARCLASSNAMEW, nullptr) : nullptr;
-        require(toolbar != nullptr, "find Notepad4 toolbar");
-        const auto saveTo = [&](const fs::path& file, const char* name) {
-            fs::create_directories(file.parent_path());
-            const auto before = backend.title(b.id);
-            const auto toolbarButtons = rows(toolbar);
-            const auto save = std::ranges::find_if(toolbarButtons, [](const Row& row) {
-                return row.title.find(L"另存为") != std::wstring::npos || row.title.find(L"Save As") != std::wstring::npos;
-            });
-            require(save != toolbarButtons.end() && click(toolbar, save->point), "click native Save As toolbar button");
-            HWND dialog{};
-            require(until([&] { dialog = backend.popup(b.id); return dialog && filenameEditFocused(dialog); }),
-                    "native Save As owns the editor and has an active filename edit field");
-            require(listQuery(list, LVM_GETITEMCOUNT) == 2, "Save As dialog does not add a tab");
-            require(key(dialog, 'A', VK_CONTROL) && filenameEditFocused(dialog) && injectText(file.native()),
-                    "type the dedicated output path into the owned Save As dialog");
-            const auto confirm = GetTickCount64();
-            require(key(dialog, VK_RETURN), "confirm the isolated test Save As");
-            std::wstring after;
-            std::uint64_t changed = 0;
-            require(until([&] {
-                after = backend.title(b.id);
-                if (!changed && after != before) changed = GetTickCount64();
-                if (IsWindow(dialog) || after == before || !fileContains(file, "beta") ||
-                    listQuery(list, LVM_GETITEMCOUNT) != 2) return false;
-                const auto visible = rows(list);
-                return std::ranges::find(visible, after, &Row::title) != visible.end() &&
-                       std::ranges::find(visible, before, &Row::title) == visible.end();
-            }, 3500), "file is saved, native title and same sidebar row update, old title disappears");
-            require(backend.matches(b.id), "Save As keeps the same editor identity");
-            const auto confirmed = GetTickCount64();
-            std::cout << "TC-02 " << name << " confirm_to_tab_ms=" << confirmed - confirm
-                      << " native_title_to_tab_ms=" << confirmed - changed << std::endl;
-            return after;
-        };
         require(until([&] { return editorFocused(b.id); }), "test editor is ready to open Save As");
         const auto renamed = bFile.parent_path() / L"renamed-document.txt";
-        const auto afterRename = saveTo(renamed, "same directory, renamed file");
+        const auto afterRename = saveTo(backend, b.id, list, renamed, "beta", "TC-02 same directory, renamed file");
         require(afterRename.find(renamed.filename().native()) != std::wstring::npos, "renamed filename appears in title");
         clickTab(renamed.filename().native(), b.id);
         const auto moved = runDir / L"另存为路径" / renamed.filename();
-        const auto afterMove = saveTo(moved, "same filename, another directory");
+        const auto afterMove = saveTo(backend, b.id, list, moved, "beta", "TC-02 same filename, another directory");
         require(afterMove.find(moved.parent_path().filename().native()) != std::wstring::npos,
                 "new directory from native caption appears in the updated tab");
         clickTab(afterMove, b.id);
@@ -942,8 +1156,8 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 5 || argc > 10) return 2;
-    bool performance = false, record = false, geometry = false, saveAs = false, markdown = false;
+    if (argc < 5) return 2;
+    bool performance = false, record = false, geometry = false, saveAs = false, markdown = false, trayThemeLinks = false;
     for (int i = 5; i < argc; ++i) {
         const std::wstring_view option(argv[i]);
         if (option == L"--performance") performance = true;
@@ -951,6 +1165,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (option == L"--geometry") geometry = true;
         else if (option == L"--save-as") saveAs = true;
         else if (option == L"--markdown") markdown = true;
+        else if (option == L"--tray-theme-links") trayThemeLinks = true;
         else return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -958,7 +1173,8 @@ int wmain(int argc, wchar_t** argv) {
     int result = 1;
     try {
         result = run(fs::absolute(argv[1]).make_preferred(), fs::absolute(argv[2]).make_preferred(),
-                     fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(), performance, record, geometry, saveAs, markdown);
+                     fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(),
+                     performance, record, geometry, saveAs, markdown, trayThemeLinks);
     } catch (const std::exception& error) {
         std::cout << "FAIL " << error.what() << std::endl;
     }

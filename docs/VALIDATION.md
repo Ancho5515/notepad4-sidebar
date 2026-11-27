@@ -112,4 +112,33 @@ pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -
 
 延迟从发送桌面输入到读取到预览控件中的新文字且确认原编辑区焦点为止。记录位于 `build/validation/20261126-160524-37112/results.txt`。负坐标、分栏宽度不足及奇数像素分栏有单测覆盖。Markdown 预览跨屏和其他 Notepad4 版本尚未执行真实验收。
 
+## 托盘、明暗跟随和链接
+
+2026-11-27 使用 Windows 11 Pro 25H2、原版 Notepad4 v26.10r6392 x64 的项目内副本和 150% 主屏。运行前以 SHA-256 核对 Notepad4 副本，桌面验收只使用独立测试窗口、配置和文档。
+
+```powershell
+pwsh -NoProfile -File scripts/build.ps1 -Configuration Release
+pwsh -NoProfile -File scripts/test.ps1 -Configuration Release -Interactive
+pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -TrayThemeLinks
+```
+
+| 编号 | 结果 | 证据与范围 |
+| --- | --- | --- |
+| TC-30 | 通过 | Windows Shell 实际注册托盘图标，无编辑器时不弹出侧栏；普通重复启动保持待命，`--show` 显示已有侧栏。随后打开 Notepad4 自动接管且保持原编辑焦点。隔离快捷方式测试覆盖创建、取消、重复操作和 `--portable` 参数。未执行实际注销登录及物理托盘菜单点击。 |
+| TC-31 | 通过 | 使用原版 Notepad4 主题命令触发浅色、深色、再回浅色，预览关闭时侧栏同样跟随。读取真实界面像素检查侧栏标题、复选框、普通和选中标签，以及预览标题、正文、引用、代码与链接。最低对比度为浅色 6.94∶1、深色 8.71∶1。 |
+| TC-32 | 通过 | Ctrl+右键时默认浏览器访问实际的本机测试网页，资源管理器选中含中文及空格的相对路径文件。Ctrl+左键和普通右键未发起测试网页请求。 |
+| TC-33 | 通过 | Notepad4 原生另存为同时改名、换目录后，同一窗口标签同步文件名与目录，预览继续工作。原相对链接选中新目录下的文件，原生标题到标签更新为 32 ms。 |
+
+记录和三张界面截图位于 `build/validation/20261127-085237-21676/`，对应 `results.txt`、`theme-light.bmp`、`theme-dark.bmp` 和 `theme-light-return.bmp`。
+
+Release CTest 通过 5 项。真实纯文本另存为分别覆盖同目录改名及同文件名换目录，原生标题到标签更新分别为 31 ms 和 0 ms（同一次轮询）。记录位于 `build/validation/20261127-085325-42636/results.txt`。
+
+| Markdown 回归 | 旧版 | 新版 |
+| --- | --- | --- |
+| 普通文档，20 次输入 | P50 203 ms，P95 219 ms | 复测 P50 203 ms，P95 219 ms |
+| 160 KiB 文档，6 次输入 | P50 328 ms，P95 360 ms | 两次完整测试的 P50 为 328 ms，P95 为 359 ms 和 1297 ms |
+| 160 KiB 文档，约 20 秒空闲 | 单核平均 0.312%，私有内存 4.63 MiB | 稳定空闲复测单核平均 0.313%，私有内存 6.49 MiB |
+
+两次完整回归均通过最大化与还原、快速切换、未保存内容同步和超限提示。一次中止的重复测试中，复查确认原编辑器未收到完整的测试键入。记录位于 `build/validation/baseline-20261127-085525-33816/results.txt`、`build/validation/20261127-085331-12964/results.txt` 和 `build/validation/20261127-085818-42984/results.txt`。
+
 同一 Release 还通过了原有窗口操作和另存为回归。分别见 `build/validation/20261126-160633-15724/results.txt` 与 `build/validation/20261126-160714-33344/results.txt`。另存为改变文件名和目录时，原生标题变化到标签更新分别用时 47 ms 和 16 ms。

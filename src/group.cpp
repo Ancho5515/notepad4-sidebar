@@ -653,6 +653,12 @@ bool GroupController::hasForeground() const {
     return member && member->available && !member->state.iconic;
 }
 
+std::optional<WindowId> GroupController::activeEditor() const {
+    const auto* member = byKey(active_);
+    if (!member || !member->available || member->state.iconic || member->state.blocked) return std::nullopt;
+    return member->original.id;
+}
+
 bool GroupController::foregroundIsPopup() const {
     return foreground_ != backend_.rootOwner(foreground_) || backend_.menuOpen(foreground_);
 }

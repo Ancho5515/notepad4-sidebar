@@ -46,6 +46,7 @@ public:
     void notice(std::wstring text);
     std::optional<Rect> sidebarRect() const;
     std::optional<MarkdownPane> markdownPane() const;
+    std::optional<WindowId> activeEditor() const;
     bool hasForeground() const;
     bool foregroundIsPopup() const;
     bool hasAvailable() const;

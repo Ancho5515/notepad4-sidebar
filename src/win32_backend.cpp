@@ -169,6 +169,22 @@ std::wstring Win32Backend::title(const WindowId& id) const {
     return caption;
 }
 
+bool Win32Backend::editorMatches(HWND editor, const WindowId& id) {
+    DWORD pid{};
+    wchar_t cls[32]{};
+    return editor && GetWindowThreadProcessId(editor, &pid) == id.thread && pid == id.pid &&
+           GetAncestor(editor, GA_PARENT) == id.hwnd && IsWindowUnicode(editor) &&
+           GetClassNameW(editor, cls, static_cast<int>(std::size(cls))) && std::wstring_view(cls) == L"Scintilla";
+}
+
+bool Win32Backend::queryEditorBackground(const WindowId& id, SENDASYNCPROC reply, ULONG_PTR token) const {
+    if (!matches(id) || IsHungAppWindow(id.hwnd)) return false;
+    const auto editor = FindWindowExW(id.hwnd, nullptr, L"Scintilla", nullptr);
+    constexpr UINT sciStyleGetBack = 2482;
+    constexpr WPARAM styleDefault = 0; // Notepad4's Scintilla fork defines STYLE_DEFAULT as 0.
+    return editorMatches(editor, id) && SendMessageCallbackW(editor, sciStyleGetBack, styleDefault, 0, reply, token);
+}
+
 MarkdownText Win32Backend::markdownText(const MarkdownSource& source, std::stop_token canceled) const {
     const auto& main = source.window;
     const auto current = [&] {
@@ -179,14 +195,7 @@ MarkdownText Win32Backend::markdownText(const MarkdownSource& source, std::stop_
     };
     if (!current()) return {TextStatus::Skipped, {}};
     const HWND editor = FindWindowExW(main.hwnd, nullptr, L"Scintilla", nullptr);
-    const auto childMatches = [&] {
-        DWORD pid{};
-        wchar_t cls[32]{};
-        return editor && GetWindowThreadProcessId(editor, &pid) == main.thread && pid == main.pid &&
-               GetAncestor(editor, GA_PARENT) == main.hwnd && IsWindowUnicode(editor) &&
-               GetClassNameW(editor, cls, static_cast<int>(std::size(cls))) && std::wstring_view(cls) == L"Scintilla";
-    };
-    if (!childMatches() || IsHungAppWindow(main.hwnd)) return {TextStatus::Unavailable, {}};
+    if (!editorMatches(editor, main) || IsHungAppWindow(main.hwnd)) return {TextStatus::Unavailable, {}};
 
     constexpr UINT flags = SMTO_ABORTIFHUNG | SMTO_BLOCK | SMTO_ERRORONEXIT;
     constexpr UINT sciGetLength = 2006; // Document length in bytes. Scalar reply only.
@@ -194,7 +203,7 @@ MarkdownText Win32Backend::markdownText(const MarkdownSource& source, std::stop_
     if (canceled.stop_requested()) return {TextStatus::Skipped, {}};
     if (!SendMessageTimeoutW(editor, sciGetLength, 0, 0, flags, 75, &byteCount)) return {TextStatus::Unavailable, {}};
     if (byteCount > markdownByteLimit) return {TextStatus::TooLarge, {}};
-    if (!current() || !childMatches()) return {TextStatus::Skipped, {}};
+    if (!current() || !editorMatches(editor, main)) return {TextStatus::Skipped, {}};
 
     // Room for characters inserted between the two messages and for the terminator.
     std::wstring text(std::min<std::size_t>(byteCount + 257, markdownByteLimit + 2), L'\0');
@@ -202,7 +211,7 @@ MarkdownText Win32Backend::markdownText(const MarkdownSource& source, std::stop_
     if (canceled.stop_requested()) return {TextStatus::Skipped, {}};
     if (!SendMessageTimeoutW(editor, WM_GETTEXT, text.size(), reinterpret_cast<LPARAM>(text.data()), flags, 75, &chars))
         return {TextStatus::Unavailable, {}};
-    if (!current() || !childMatches() || chars >= text.size() - 1) return {TextStatus::Skipped, {}};
+    if (!current() || !editorMatches(editor, main) || chars >= text.size() - 1) return {TextStatus::Skipped, {}};
     if (chars > markdownByteLimit) return {TextStatus::TooLarge, {}};
     text.resize(chars);
     if (text.find(L'\0') != text.npos) return {TextStatus::Unavailable, {}};

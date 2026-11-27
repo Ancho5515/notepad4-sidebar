@@ -1,15 +1,32 @@
 #include "preview.h"
-#include "markdown.h"
+#include "link_target.h"
 
 #include <richedit.h>
+#include <richole.h>
+#include <tom.h>
+#include <wrl/client.h>
 
 #include <chrono>
 #include <cstring>
+#include <memory>
 
 namespace sidebar {
 namespace {
 constexpr wchar_t previewClass[] = L"Notepad4Sidebar.MarkdownPreview";
 constexpr wchar_t caption[] = L"Markdown 预览";
+
+struct LinkLaunch {
+    LinkTarget target;
+    HWND recipient;
+    UINT errorMessage;
+};
+
+void CALLBACK launchLink(PTP_CALLBACK_INSTANCE, void* context) {
+    const std::unique_ptr<LinkLaunch> launch(static_cast<LinkLaunch*>(context));
+    const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if (!openLink(launch->target)) PostMessageW(launch->recipient, launch->errorMessage, 0, 0);
+    if (SUCCEEDED(apartment)) CoUninitialize();
+}
 
 DWORD CALLBACK streamRtf(DWORD_PTR cookie, BYTE* bytes, LONG capacity, LONG* written) {
     auto& view = *reinterpret_cast<std::string_view*>(cookie);
@@ -23,19 +40,19 @@ DWORD CALLBACK streamRtf(DWORD_PTR cookie, BYTE* bytes, LONG capacity, LONG* wri
 
 PreviewWindow::~PreviewWindow() { stop(); }
 
-bool PreviewWindow::create(HWND recipient, UINT message) {
+bool PreviewWindow::create(HWND recipient, UINT message, UINT linkErrorMessage) {
     if (window_) return true;
     richEdit_ = LoadLibraryExW(L"Msftedit.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     if (!richEdit_) return false;
     const auto instance = GetModuleHandleW(nullptr);
     const WNDCLASSW cls{0, procedure, 0, 0, instance, nullptr, LoadCursorW(nullptr, IDC_ARROW),
-                        GetSysColorBrush(COLOR_BTNFACE), nullptr, previewClass};
+                        nullptr, nullptr, previewClass};
     if (!RegisterClassW(&cls) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
         stop();
         return false;
     }
     window_ = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, previewClass, caption, WS_POPUP | WS_CLIPCHILDREN,
-                              0, 0, 1, 1, nullptr, nullptr, instance, nullptr);
+                              0, 0, 1, 1, nullptr, nullptr, instance, this);
     if (!window_) {
         stop();
         return false;
@@ -50,19 +67,37 @@ bool PreviewWindow::create(HWND recipient, UINT message) {
     }
     recipient_ = recipient;
     message_ = message;
+    linkErrorMessage_ = linkErrorMessage;
     SendMessageW(content_, EM_SETUNDOLIMIT, 0, 0);
     SendMessageW(content_, EM_AUTOURLDETECT, FALSE, 0);
+    const auto mask = SendMessageW(content_, EM_GETEVENTMASK, 0, 0);
+    SendMessageW(content_, EM_SETEVENTMASK, 0, mask | ENM_LINK);
+    SendMessageW(content_, EM_SETEDITSTYLE, SES_NOFOCUSLINKNOTIFY, SES_NOFOCUSLINKNOTIFY);
     SendMessageW(content_, EM_EXLIMITTEXT, 0, markdownByteLimit + 6000);
+    applyTextColors();
     return true;
+}
+
+void PreviewWindow::setAppearance(Appearance appearance) {
+    if (appearance_ == appearance) return;
+    appearance_ = appearance;
+    if (!window_) return;
+    InvalidateRect(window_, nullptr, TRUE);
+    InvalidateRect(label_, nullptr, TRUE);
+    if (!visible_) applyTextColors();
 }
 
 void PreviewWindow::show(const MarkdownPane& pane) {
     if (!window_) return;
     const HWND foreground = GetForegroundWindow();
     if (foreground != pane.source.window.hwnd && foreground != recipient_) return hide();
-    Request next{pane.source, MulDiv(pane.bounds.width(), 96, static_cast<int>(pane.dpi))};
+    Request next{pane.source, MulDiv(pane.bounds.width(), 96, static_cast<int>(pane.dpi)), appearance_};
     if (visible_ != next) {
-        if (!visible_ || visible_->source != next.source) SetWindowTextW(content_, L"正在更新预览…");
+        if (!visible_ || visible_->source != next.source) {
+            links_.clear();
+            SetWindowTextW(content_, L"正在更新预览…");
+            applyTextColors();
+        }
         visible_ = next;
         request(std::move(next));
         if (!worker_.joinable()) worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
@@ -79,6 +114,7 @@ void PreviewWindow::hide() {
     if (!visible_) return;
     request(std::nullopt);
     visible_.reset();
+    links_.clear();
     ShowWindow(window_, SW_HIDE);
     SetWindowTextW(content_, L"");
 }
@@ -125,7 +161,8 @@ void PreviewWindow::run(std::stop_token stop) {
                 (snapshot.status != previousStatus || snapshot.text != previousText)) {
                 previousStatus = snapshot.status;
                 previousText = std::move(snapshot.text);
-                frame = Frame{previousStatus, previousStatus == TextStatus::Ready ? renderMarkdown(previousText, current.widthDip) : std::string{}};
+                frame = Frame{previousStatus, previousStatus == TextStatus::Ready ?
+                    renderMarkdown(previousText, current.widthDip, current.appearance) : RenderedMarkdown{}};
             }
             lock.lock();
             if (canceled.stop_requested() || stop.stop_requested()) break;
@@ -151,38 +188,93 @@ void PreviewWindow::refresh() {
         const std::lock_guard guard(lock_);
         next = std::exchange(ready_, std::nullopt);
     }
-    if (!next || !visible_ || !IsWindowVisible(window_)) return;
-    const HWND foreground = GetForegroundWindow();
-    if (foreground != visible_->source.window.hwnd && foreground != recipient_) return;
-    const auto editorCaption = backend_.title(visible_->source.window);
-    if (markdownDocument(editorCaption) != visible_->source.document) return;
-    replaceText(*next);
+    if (next && currentDocument()) replaceText(std::move(*next));
 }
 
-void PreviewWindow::replaceText(const Frame& frame) {
-    if (frame.status == TextStatus::TooLarge) {
-        SetWindowTextW(content_, L"文档超过 256 KiB，已暂停预览。");
-        return;
-    }
-    if (frame.status == TextStatus::Unavailable) {
-        SetWindowTextW(content_, L"无法读取当前编辑窗口，稍后重试。");
-        return;
-    }
-    if (frame.rtf.empty()) {
-        SetWindowTextW(content_, L"文档排版超出预览上限。");
-        return;
-    }
+bool PreviewWindow::currentDocument() const {
+    if (!visible_ || !IsWindowVisible(window_)) return false;
+    const HWND foreground = GetForegroundWindow();
+    if (foreground != visible_->source.window.hwnd && foreground != recipient_) return false;
+    const auto editorCaption = backend_.title(visible_->source.window);
+    return markdownDocument(editorCaption) == visible_->source.document;
+}
 
+void PreviewWindow::replaceText(Frame frame) {
     POINT scroll{};
     SendMessageW(content_, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
     SendMessageW(content_, WM_SETREDRAW, FALSE, 0);
-    std::string_view input(frame.rtf);
-    EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&input), 0, streamRtf};
-    SendMessageW(content_, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
-    if (stream.dwError) SetWindowTextW(content_, L"无法显示 Markdown 预览。");
-    else SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+    links_.clear();
+    applyTextColors();
+    const wchar_t* status = nullptr;
+    if (frame.status == TextStatus::TooLarge) status = L"文档超过 256 KiB，已暂停预览。";
+    else if (frame.status == TextStatus::Unavailable) status = L"无法读取当前编辑窗口，稍后重试。";
+    else if (frame.rendered.rtf.empty()) status = L"文档排版超出预览上限。";
+    else {
+        std::string_view input(frame.rendered.rtf);
+        EDITSTREAM stream{reinterpret_cast<DWORD_PTR>(&input), 0, streamRtf};
+        SendMessageW(content_, EM_STREAMIN, SF_RTF, reinterpret_cast<LPARAM>(&stream));
+        if (stream.dwError) status = L"无法显示 Markdown 预览。";
+        else {
+            links_ = std::move(frame.rendered.links);
+            SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
+        }
+    }
+    if (status) {
+        SetWindowTextW(content_, L"");
+        applyTextColors();
+        SetWindowTextW(content_, status);
+    }
     SendMessageW(content_, WM_SETREDRAW, TRUE, 0);
     InvalidateRect(content_, nullptr, TRUE);
+}
+
+void PreviewWindow::applyTextColors() {
+    if (!content_) return;
+    const auto colors = palette(appearance_);
+    SendMessageW(content_, EM_SETBKGNDCOLOR, FALSE, colors.canvas.value());
+    CHARFORMAT2W format{};
+    format.cbSize = sizeof(format);
+    format.dwMask = CFM_COLOR;
+    format.crTextColor = colors.text.value();
+    SendMessageW(content_, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&format));
+}
+
+void PreviewWindow::activateLink(LONG start, LONG end) {
+    using Microsoft::WRL::ComPtr;
+    if (links_.empty() || !currentDocument()) return;
+    ComPtr<IRichEditOle> richOle;
+    ComPtr<ITextDocument> document;
+    ComPtr<ITextRange> range;
+    ComPtr<ITextRange2> link;
+    if (!SendMessageW(content_, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(richOle.GetAddressOf())) ||
+        FAILED(richOle.As(&document)) || FAILED(document->Range(start, end, range.GetAddressOf())) ||
+        FAILED(range.As(&link))) return;
+    BSTR url{};
+    if (FAILED(link->GetURL(&url)) || !url) return;
+    std::wstring_view id(url, SysStringLen(url));
+    if (id.size() >= 2 && id.front() == L'"' && id.back() == L'"') {
+        id.remove_prefix(1);
+        id.remove_suffix(1);
+    }
+    std::optional<LinkTarget> target;
+    if (id.starts_with(markdownLinkPrefix)) {
+        id.remove_prefix(markdownLinkPrefix.size());
+        std::size_t index = 0;
+        for (const auto c : id) {
+            if (c < L'0' || c > L'9' || index >= links_.size()) { index = links_.size(); break; }
+            index = index * 10 + static_cast<std::size_t>(c - L'0');
+        }
+        if (!id.empty() && index < links_.size()) target = resolveLink(links_[index], visible_->source.document);
+    }
+    SysFreeString(url);
+    if (target) {
+        auto launch = std::make_unique<LinkLaunch>(LinkLaunch{std::move(*target), recipient_, linkErrorMessage_});
+        if (TrySubmitThreadpoolCallback(launchLink, launch.get(), nullptr)) {
+            launch.release();
+            return;
+        }
+    }
+    PostMessageW(recipient_, linkErrorMessage_, 0, 0);
 }
 
 void PreviewWindow::sizeControls() {
@@ -207,8 +299,42 @@ void PreviewWindow::sizeControls() {
 }
 
 LRESULT CALLBACK PreviewWindow::procedure(HWND window, UINT message, WPARAM w, LPARAM l) {
+    if (message == WM_NCCREATE) {
+        const auto* create = reinterpret_cast<const CREATESTRUCTW*>(l);
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(create->lpCreateParams));
+    }
+    const auto self = reinterpret_cast<PreviewWindow*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    return self ? self->message(window, message, w, l) : DefWindowProcW(window, message, w, l);
+}
+
+LRESULT PreviewWindow::message(HWND window, UINT message, WPARAM w, LPARAM l) {
     if (message == WM_MOUSEACTIVATE) return MA_NOACTIVATE;
     if (message == WM_CLOSE) return 0;
+    if (message == WM_ERASEBKGND || (message == WM_CTLCOLORSTATIC && reinterpret_cast<HWND>(l) == label_)) {
+        const auto dc = reinterpret_cast<HDC>(w);
+        const auto colors = palette(appearance_);
+        const auto brush = static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+        SetDCBrushColor(dc, colors.surface.value());
+        if (message == WM_CTLCOLORSTATIC) {
+            SetTextColor(dc, colors.text.value());
+            SetBkColor(dc, colors.surface.value());
+            return reinterpret_cast<LRESULT>(brush);
+        }
+        RECT bounds{};
+        GetClientRect(window, &bounds);
+        FillRect(dc, &bounds, brush);
+        return 1;
+    }
+    if (message == WM_NOTIFY) {
+        const auto* note = reinterpret_cast<const NMHDR*>(l);
+        if (note->hwndFrom == content_ && note->code == EN_LINK) {
+            const auto& link = *reinterpret_cast<const ENLINK*>(l);
+            if (link.msg == WM_RBUTTONUP && (link.wParam & MK_CONTROL)) {
+                activateLink(link.chrg.cpMin, link.chrg.cpMax);
+                return 1;
+            }
+        }
+    }
     return DefWindowProcW(window, message, w, l);
 }
 

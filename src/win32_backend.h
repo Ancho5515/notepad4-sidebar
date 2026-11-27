@@ -69,6 +69,7 @@ public:
     bool matches(const WindowId& id) const;
     std::optional<Observation> observe(const WindowId& id) const;
     std::wstring title(const WindowId& id) const;
+    bool queryEditorBackground(const WindowId& id, SENDASYNCPROC reply, ULONG_PTR token) const;
     MarkdownText markdownText(const MarkdownSource& source, std::stop_token canceled) const;
     HWND rootOwner(HWND window) const;
     HWND popup(const WindowId& id) const;
@@ -85,6 +86,7 @@ public:
     Rect originalNormal(const Snapshot& original) const;
 
 private:
+    static bool editorMatches(HWND editor, const WindowId& id);
     std::wstring class_;
     DWORD integrity_{};
 };
