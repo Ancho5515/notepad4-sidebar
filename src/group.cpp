@@ -62,6 +62,11 @@ void GroupController::scan(bool manual) {
 
     std::erase_if(members_, [&](const Member& m) { return !backend_.matches(m.original.id); });
     std::erase_if(excluded_, [&](const Exclusion& e) { return !backend_.matches(e.id); });
+    if (members_.empty()) {
+        geometry_.minimized = false;
+        restoreCandidate_ = 0;
+        restoreIntent_.reset();
+    }
     for (auto& member : members_) {
         const auto state = backend_.observe(member.original.id);
         const bool returned = !member.available && state.has_value();
