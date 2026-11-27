@@ -18,6 +18,7 @@ inline constexpr std::wstring_view markdownLinkPrefix = L"https://preview.invali
 struct RenderedMarkdown {
     std::string rtf;
     std::vector<std::wstring> links;
+    std::vector<std::wstring> headings;
 };
 RenderedMarkdown renderMarkdown(std::wstring_view text, int widthDip, Appearance appearance);
 

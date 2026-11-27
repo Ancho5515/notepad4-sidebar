@@ -9,6 +9,8 @@
 
 namespace sidebar {
 
+enum class PreviewLinkError : WPARAM { OpenFailed, MissingHeading };
+
 class PreviewWindow {
 public:
     ~PreviewWindow();
@@ -34,7 +36,8 @@ private:
     void replaceText(Frame frame);
     void applyTextColors();
     bool currentDocument() const;
-    void activateLink(LONG start, LONG end);
+    bool activateLink(LONG start, LONG end, bool shellGesture);
+    bool clickAnchor(UINT mouseMessage, WPARAM keys, LPARAM location);
     LRESULT message(HWND window, UINT message, WPARAM w, LPARAM l);
     static LRESULT CALLBACK procedure(HWND, UINT, WPARAM, LPARAM);
 
@@ -45,6 +48,8 @@ private:
     HFONT headerFont_{};
     Appearance appearance_ = Appearance::Light;
     std::vector<std::wstring> links_;
+    std::vector<std::wstring> headings_;
+    std::optional<POINTL> leftPress_;
     std::optional<Request> visible_;
     std::mutex lock_;
     std::condition_variable_any changed_;

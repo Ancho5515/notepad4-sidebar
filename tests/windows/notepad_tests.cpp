@@ -1,17 +1,21 @@
 #include "desktop_checks.h"
 #include "clip.h"
+#include "preview.h"
 #include "theme.h"
 
+#include <commdlg.h>
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <oleacc.h>
 #include <psapi.h>
+#include <richedit.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <ranges>
 #include <stdexcept>
 #include <vector>
@@ -170,12 +174,17 @@ void showRect(const char* label, Rect r) {
     std::cout << label << ' ' << r.left << ',' << r.top << ',' << r.right << ',' << r.bottom << std::endl;
 }
 
-bool movePointer(POINT point) {
+INPUT absolutePointerMove(POINT point) {
     INPUT move{};
     move.type = INPUT_MOUSE;
     move.mi.dx = MulDiv(point.x - GetSystemMetrics(SM_XVIRTUALSCREEN), 65535, GetSystemMetrics(SM_CXVIRTUALSCREEN) - 1);
     move.mi.dy = MulDiv(point.y - GetSystemMetrics(SM_YVIRTUALSCREEN), 65535, GetSystemMetrics(SM_CYVIRTUALSCREEN) - 1);
     move.mi.dwFlags = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK | MOUSEEVENTF_MOVE;
+    return move;
+}
+
+bool movePointer(POINT point) {
+    auto move = absolutePointerMove(point);
     return SendInput(1, &move, sizeof(move)) == 1 && until([&] {
         POINT cursor{};
         return GetCursorPos(&cursor) &&
@@ -652,6 +661,162 @@ void verifyTabLabels(HWND panel, HWND list, const WindowId& a, const WindowId& b
         return !sample.bgr.empty() && sample.count(listArea(list), palette(Appearance::Light).link.value()) == 0;
     }), "a unique remaining document loses its difference highlight");
     passed("TC-35 pixel scrolling, full-row activation and context menu, highlight removed after peer closes");
+}
+
+int runMarkdownAnchors(const fs::path& source, const fs::path& runDir, const fs::path& sample = {},
+                       std::wstring_view sampleLink = {}, std::wstring_view sampleHeading = {}) {
+    Fixtures fixtures;
+    const auto editor = stage(source, runDir / L"editor", L"Notepad4.exe");
+    fs::path file;
+    if (sample.empty()) {
+        std::string text = "# Anchor fixture\r\n\r\n"
+                           "- [Numbered heading](#81-设置亮度)\r\n"
+                           "- [Encoded duplicate](#%E9%87%8D%E5%A4%8D-1)\r\n"
+                           "- [Missing heading](#absent)\r\n\r\n"
+                           "[External link](./local.txt)\r\n\r\n"
+                           "| A | B |\r\n| --- | --- |\r\n| 1 | 2 |\r\n\r\n"
+                           "```md\r\n# Not a heading\r\n```\r\n\r\n";
+        const std::string spacer = "A paragraph between heading targets.\r\n\r\n";
+        for (int i = 0; i < 36; ++i) text += spacer;
+        text += "### 8.1 设置亮度\r\n\r\n## 重复\r\n\r\n";
+        for (int i = 0; i < 36; ++i) text += spacer;
+        text += "## 重复\r\n\r\nSecond duplicate body.\r\n\r\n[Back to top](#)\r\n\r\n";
+        for (int i = 0; i < 36; ++i) text += spacer;
+        file = document(runDir / L"docs", L"anchor-fixture.md", text);
+    } else file = stage(sample, runDir / L"docs", sample.filename().c_str());
+
+    const Win32Backend backend;
+    const auto app = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(file), true).id);
+    const auto monitor = monitorOf(app.id.hwnd);
+    const int left = monitor.work.left + pixels(30, monitor.dpi), top = monitor.work.top + pixels(36, monitor.dpi);
+    const int width = std::min(pixels(620, monitor.dpi), (monitor.work.right - left) / 2);
+    const int height = std::min(pixels(540, monitor.dpi), monitor.work.bottom - top);
+    const Rect editorRect{left, top, left + width, top + height};
+    require(backend.move(app.id, editorRect) && until([&] { return sameFrame(frame(app.id.hwnd), editorRect); }),
+            "position dedicated Notepad4 window");
+    backend.activate(app.id);
+    if (!until([&] { return editorFocused(app.id); }, 650)) {
+        const HWND input = FindWindowExW(app.id.hwnd, nullptr, L"Scintilla", nullptr);
+        click(input, center(bounds(input)));
+    }
+    if (!editorFocused(app.id)) {
+        std::cout << "Bring this run's Notepad4 fixture to the foreground." << std::endl;
+        require(until([&] { return editorFocused(app.id); }, 20000), "focus the test editor");
+    }
+
+    const auto sink = std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)>(
+        CreateWindowW(L"STATIC", nullptr, 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, GetModuleHandleW(nullptr), nullptr),
+        DestroyWindow);
+    constexpr UINT ready = WM_APP + 1, error = WM_APP + 2;
+    PreviewWindow preview;
+    require(sink && preview.create(sink.get(), ready, error), "create an isolated production Rich Edit preview");
+    const auto title = backend.title(app.id);
+    const MarkdownPane pane{{app.id, 1, std::wstring(markdownDocument(title))},
+                            {left + width, top, left + 2 * width, top + height}, monitor.dpi};
+    preview.show(pane);
+    HWND content{};
+    EnumThreadWindows(GetCurrentThreadId(), [](HWND window, LPARAM param) -> BOOL {
+        const auto rich = FindWindowExW(window, nullptr, L"RICHEDIT50W", nullptr);
+        if (!rich) return TRUE;
+        *reinterpret_cast<HWND*>(param) = rich;
+        return FALSE;
+    }, reinterpret_cast<LPARAM>(&content));
+    require(content && IsWindowVisible(content), "show the preview beside the test editor");
+    unsigned missing = 0, openFailures = 0;
+    const auto pump = [&] {
+        MSG event{};
+        while (PeekMessageW(&event, nullptr, 0, 0, PM_REMOVE)) {
+            if (event.hwnd == sink.get() && event.message == ready) preview.refresh();
+            else if (event.hwnd == sink.get() && event.message == error) {
+                if (event.wParam == static_cast<WPARAM>(PreviewLinkError::MissingHeading)) ++missing;
+                else ++openFailures;
+            }
+            else DispatchMessageW(&event);
+        }
+    };
+    const auto find = [&](std::wstring_view label) {
+        FINDTEXTEXW query{{0, -1}, label.data(), {}};
+        return SendMessageW(content, EM_FINDTEXTEXW, FR_DOWN | FR_MATCHCASE, reinterpret_cast<LPARAM>(&query));
+    };
+    const auto firstLine = [&] {
+        const auto line = SendMessageW(content, EM_GETFIRSTVISIBLELINE, 0, 0);
+        return static_cast<LONG>(SendMessageW(content, EM_LINEINDEX, line, 0));
+    };
+    const auto visibleStart = [&] {
+        wchar_t text[129]{};
+        const LONG start = firstLine();
+        TEXTRANGEW range{{start, start + 128}, text};
+        SendMessageW(content, EM_GETTEXTRANGE, 0, reinterpret_cast<LPARAM>(&range));
+        return std::wstring(text);
+    };
+    const auto linkPoint = [&](std::wstring_view text) {
+        require(until([&] { pump(); return find(text) >= 0; }, 4500), "link label is rendered by the real editor preview");
+        POINT point{};
+        SendMessageW(content, EM_POSFROMCHAR, reinterpret_cast<WPARAM>(&point), find(text));
+        point.x += pixels(3, monitor.dpi);
+        point.y += pixels(7, monitor.dpi);
+        ClientToScreen(content, &point);
+        return point;
+    };
+    const auto leftClick = [&](POINT point) {
+        if (!editorFocused(app.id) || WindowFromPoint(point) != content) return false;
+        INPUT input[]{absolutePointerMove(point), {INPUT_MOUSE}, {INPUT_MOUSE}};
+        input[1].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
+        input[2].mi.dwFlags = MOUSEEVENTF_LEFTUP;
+        return SendInput(static_cast<UINT>(std::size(input)), input, sizeof(INPUT)) == std::size(input);
+    };
+    const auto clickLabel = [&](std::wstring_view text) {
+        require(leftClick(linkPoint(text)), "physically left-click the rendered link");
+    };
+    const auto jump = [&](std::wstring_view link, std::wstring_view heading) {
+        const auto before = firstLine();
+        clickLabel(link);
+        const bool reached = until([&] { pump(); return firstLine() != before && visibleStart().starts_with(heading); });
+        if (!reached) std::cout << "viewport_char_start=" << before << " -> " << firstLine()
+                               << " missing=" << missing << std::endl;
+        require(reached, "left-click puts the exact target heading at the top of the viewport");
+        require(editorFocused(app.id), "anchor navigation preserves Notepad4 editing focus");
+        std::cout << "PASS TC-36 visible heading " << utf8(heading.substr(0, heading.find(L'\r'))) << std::endl;
+    };
+    if (!sample.empty()) {
+        jump(sampleLink, sampleHeading);
+        return 0;
+    }
+    const auto number = linkPoint(L"Numbered heading");
+    require(capture(bounds(content)).save(runDir / L"anchors-before.bmp"), "capture links before navigation");
+    const auto topLine = firstLine();
+    require(leftClick({number.x + pixels(180, monitor.dpi), number.y}), "left-click blank space after the link");
+    clickLabel(L"External link");
+    require(drag(GetParent(content), number, {number.x + pixels(55, monitor.dpi), number.y}),
+            "drag across link text without clicking it");
+    require(!until([&] {
+        pump();
+        return firstLine() != topLine || missing || openFailures || !editorFocused(app.id);
+    }, 350), "blank space, plain left-click on a file link and dragging text cause no navigation");
+    passed("TC-36 left-click on blank space or an external link, and drag, do not navigate");
+    jump(L"Numbered heading", L"8.1 设置亮度");
+    require(capture(bounds(content)).save(runDir / L"anchors-after.bmp"), "capture the exact target after navigation");
+    preview.setAppearance(Appearance::Dark);
+    preview.show(pane);
+    const auto area = bounds(content);
+    const Rect headingArea{area.left, area.top, area.right, area.top + pixels(42, monitor.dpi)};
+    const auto dark = palette(Appearance::Dark);
+    require(until([&] {
+        pump();
+        const auto paint = capture(headingArea);
+        return visibleStart().starts_with(L"8.1 设置亮度") &&
+               paint.count(headingArea, dark.text.value()) >= 5 && paint.count(headingArea, dark.canvas.value()) >= 5;
+    }), "dark headline uses readable text and background after a preview refresh");
+    passed("TC-36 dark heading stays legible and retains the current anchor position");
+    SendMessageW(content, WM_VSCROLL, SB_TOP, 0);
+    jump(L"Encoded duplicate", L"重复\rSecond duplicate body.");
+    jump(L"Back to top", L"Anchor fixture");
+    const auto before = firstLine();
+    clickLabel(L"Missing heading");
+    require(until([&] { pump(); return missing == 1; }) && firstLine() == before && editorFocused(app.id),
+            "missing anchor reports that the heading is absent and keeps scroll and focus");
+    passed("TC-36 percent-encoded duplicate, return to top and missing target");
+    return 0;
 }
 
 int run(const fs::path& exe, const fs::path& source, const fs::path& host, const fs::path& runDir,
@@ -1296,10 +1461,11 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
 } // namespace
 
 int wmain(int argc, wchar_t** argv) {
-    if (argc < 5) return 2;
+    const bool anchors = argc > 1 && std::wstring_view(argv[1]) == L"--markdown-anchors";
+    if (anchors ? argc != 4 && argc != 7 : argc < 5) return 2;
     bool performance = false, record = false, geometry = false, saveAs = false, markdown = false, trayThemeLinks = false;
     bool wrappedTabs = false;
-    for (int i = 5; i < argc; ++i) {
+    for (int i = 5; !anchors && i < argc; ++i) {
         const std::wstring_view option(argv[i]);
         if (option == L"--performance") performance = true;
         else if (option == L"--record") record = true;
@@ -1314,9 +1480,16 @@ int wmain(int argc, wchar_t** argv) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     int result = 1;
     try {
-        result = run(fs::absolute(argv[1]).make_preferred(), fs::absolute(argv[2]).make_preferred(),
-                     fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(),
-                     performance, record, geometry, saveAs, markdown, trayThemeLinks, wrappedTabs);
+        if (anchors) {
+            const auto source = fs::absolute(argv[2]).make_preferred();
+            const auto runDir = fs::absolute(argv[3]).make_preferred();
+            result = argc == 4 ? runMarkdownAnchors(source, runDir) :
+                runMarkdownAnchors(source, runDir, fs::absolute(argv[4]), argv[5], argv[6]);
+        } else {
+            result = run(fs::absolute(argv[1]).make_preferred(), fs::absolute(argv[2]).make_preferred(),
+                         fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(),
+                         performance, record, geometry, saveAs, markdown, trayThemeLinks, wrappedTabs);
+        }
     } catch (const std::exception& error) {
         std::cout << "FAIL " << error.what() << std::endl;
     }

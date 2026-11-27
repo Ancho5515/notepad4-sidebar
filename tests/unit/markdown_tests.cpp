@@ -44,4 +44,14 @@ int main() {
     const auto dark = renderMarkdown(example, 400, Appearance::Dark);
     check(dark.rtf.find("\\red235\\green239\\blue248;") != std::string::npos && dark.rtf != rtf && dark.links == rendered.links,
           "changing appearance regenerates foreground colors without changing link targets");
+
+    const auto sections = renderMarkdown(L"[目录](#1-概述) [编码链接](#%E9%87%8D%E5%A4%8D-2)\n\n"
+        L"## 1\\. *概述*\n\n### 16.1 开启 / 关闭\n\n"
+        L"WebSocket &amp; **状态**\n----------------------\n\n"
+        L"```txt\n## 示例里的标题\n```\n\n"
+        L"## 重复\n\n## 重复-1\n\n## 重复\n\n## `参数_A`（示例）\n", 400, Appearance::Light);
+    check(sections.headings == std::vector<std::wstring>{L"1-概述", L"161-开启--关闭", L"websocket--状态",
+            L"重复", L"重复-1", L"重复-2", L"参数_a示例"}, "anchor IDs follow parsed headings, Unicode, punctuation and duplicates");
+    check(sections.links == std::vector<std::wstring>{L"#1-概述", L"#%E9%87%8D%E5%A4%8D-2"},
+          "inline anchors keep their original fragment for click dispatch");
 }
