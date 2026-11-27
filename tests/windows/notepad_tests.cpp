@@ -254,9 +254,36 @@ LRESULT listQuery(HWND list, UINT message, WPARAM index = 0, LPARAM value = 0) {
     return static_cast<LRESULT>(result);
 }
 
-struct Row { LONG index; std::wstring title; POINT point; };
+struct Row { LONG index; std::wstring title; POINT point; HWND button{}; };
+
+Rect listArea(HWND list) {
+    RECT client{};
+    GetClientRect(list, &client);
+    POINT origin{};
+    ClientToScreen(list, &origin);
+    return translated(fromWin(client), origin.x, origin.y);
+}
+
+int tabCount(HWND list) {
+    int count = 0;
+    for (auto button = GetWindow(list, GW_CHILD); button; button = GetWindow(button, GW_HWNDNEXT)) ++count;
+    return count;
+}
+
+bool tabSelected(HWND button) { return (GetWindowLongPtrW(button, GWL_STYLE) & WS_TABSTOP) != 0; }
 
 std::vector<Row> rows(HWND list) {
+    if (GetDlgCtrlID(list) == listControl) {
+        std::vector<Row> result;
+        const auto area = listArea(list);
+        for (auto button = GetWindow(list, GW_CHILD); button; button = GetWindow(button, GW_HWNDNEXT)) {
+            const auto rect = bounds(button);
+            const auto visible = Rect{rect.left, std::max(rect.top, area.top), rect.right, std::min(rect.bottom, area.bottom)};
+            result.push_back({GetDlgCtrlID(button) - 1, controlText(button), center(visible.height() > 0 ? visible : rect), button});
+        }
+        std::ranges::sort(result, {}, &Row::index);
+        return result;
+    }
     IAccessible* control{};
     if (FAILED(AccessibleObjectFromWindow(list, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible,
                                           reinterpret_cast<void**>(&control)))) return {};
@@ -362,7 +389,7 @@ std::wstring saveTo(const Win32Backend& backend, const WindowId& editor, HWND li
     HWND dialog{};
     require(until([&] { dialog = backend.popup(editor); return dialog && filenameEditFocused(dialog); }),
             "native Save As has an active filename field and is owned by the editor");
-    require(listQuery(list, LVM_GETITEMCOUNT) == 2, "Save As dialog does not add a tab");
+    require(tabCount(list) == 2, "Save As dialog does not add a tab");
     require(key(dialog, 'A', VK_CONTROL) && filenameEditFocused(dialog) && injectText(file.native()),
             "type the dedicated output path into the owned Save As dialog");
     const auto confirm = GetTickCount64();
@@ -372,7 +399,7 @@ std::wstring saveTo(const Win32Backend& backend, const WindowId& editor, HWND li
     require(until([&] {
         after = backend.title(editor);
         if (!changed && after != before) changed = GetTickCount64();
-        if (IsWindow(dialog) || after == before || !fileContains(file, content) || listQuery(list, LVM_GETITEMCOUNT) != 2) return false;
+        if (IsWindow(dialog) || after == before || !fileContains(file, content) || tabCount(list) != 2) return false;
         const auto visible = rows(list);
         return std::ranges::find(visible, after, &Row::title) != visible.end() &&
                std::ranges::find(visible, before, &Row::title) == visible.end();
@@ -460,7 +487,7 @@ void verifyTray(Fixtures& fixtures, const Win32Backend& backend, const fs::path&
     const auto app = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(file), true).id);
     if (GetForegroundWindow() == backdrop && listQuery(backdrop, WM_APP + 13, GetCurrentProcessId())) SetForegroundWindow(app.id.hwnd);
     require(until([&] { return editorFocused(app.id) && IsWindowVisible(panel) &&
-                               listQuery(GetDlgItem(panel, listControl), LVM_GETITEMCOUNT) == 1; }, 4500),
+                               tabCount(GetDlgItem(panel, listControl)) == 1; }, 4500),
             "already running sidebar discovers the later Notepad4 window and shows without taking focus");
     PostMessageW(panel, WM_CLOSE, 0, 0);
     require(until([&] { return !IsWindow(panel); }) && IsWindow(app.id.hwnd), "tray app exits without closing Notepad4");
@@ -473,10 +500,8 @@ void verifyTray(Fixtures& fixtures, const Win32Backend& backend, const fs::path&
 std::vector<POINT> verifyColors(HWND panel, HWND list, HWND preview, const WindowId& editor, Appearance appearance,
                                 std::wstring_view title, const fs::path& evidence) {
     require(editorFocused(editor), "theme validation targets the foreground test editor");
-    const auto selected = findRow(list, title).point;
-    const auto unselected = findRow(list, L"sidebar-alpha").point;
-    const int pad = pixels(6, GetDpiForWindow(panel));
-    const auto row = [&](POINT p) { const auto r = bounds(list); return Rect{r.left + 3, p.y - pad, r.right - 4, p.y + pad}; };
+    const auto selected = bounds(findRow(list, title).button);
+    const auto unselected = bounds(findRow(list, L"sidebar-alpha").button);
     const auto sideTitle = bounds(FindWindowExW(panel, nullptr, L"Static", L"Notepad4 Sidebar"));
     const auto checkbox = bounds(GetDlgItem(panel, markdownControl));
     const auto header = bounds(FindWindowExW(preview, nullptr, L"Static", nullptr));
@@ -493,7 +518,6 @@ std::vector<POINT> verifyColors(HWND panel, HWND list, HWND preview, const Windo
     const bool painted = until([&] {
         if (!editorFocused(editor) || !IsWindowVisible(panel) || !IsWindowVisible(preview) ||
             content.width() <= 0 || content.height() <= 0) return false;
-        if (listQuery(list, LVM_GETTEXTCOLOR) != foreground || listQuery(list, LVM_GETBKCOLOR) != canvas) return false;
         screen = capture(image);
         const auto paragraph = capture(content);
         const auto main = paragraph.textLines(foreground);
@@ -504,8 +528,8 @@ std::vector<POINT> verifyColors(HWND panel, HWND list, HWND preview, const Windo
         return screen.count(sideTitle, foreground) >= 5 && screen.count(sideTitle, surface) >= 100 &&
                screen.count(checkbox, foreground) >= 5 &&
                (screen.count(checkbox, surface) >= 100 || screen.count(checkbox, selection) >= 100) &&
-               screen.count(row(selected), foreground) >= 5 && screen.count(row(selected), selection) >= 100 &&
-               screen.count(row(unselected), foreground) >= 5 && screen.count(row(unselected), canvas) >= 100 &&
+               screen.count(selected, foreground) >= 5 && screen.count(selected, selection) >= 100 &&
+               screen.count(unselected, foreground) >= 5 && screen.count(unselected, canvas) >= 100 &&
                screen.count(header, foreground) >= 5 && screen.count(header, surface) >= 100 &&
                screen.count(content, quoteColor) >= 5 && screen.count(content, canvas) >= 100 &&
                screen.count(codeRow, foreground) >= 5 && screen.count(codeRow, code) >= 20;
@@ -514,8 +538,8 @@ std::vector<POINT> verifyColors(HWND panel, HWND list, HWND preview, const Windo
         require(screen.save(evidence), "save the test group only as evidence");
         if (!painted) {
             std::cout << "pixels title=" << screen.count(sideTitle, foreground) << " checkbox=" << screen.count(checkbox, foreground)
-                      << " selected=" << screen.count(row(selected), selection) << "/" << screen.count(row(selected), foreground)
-                      << " normal=" << screen.count(row(unselected), foreground) << " header=" << screen.count(header, foreground)
+                      << " selected=" << screen.count(selected, selection) << "/" << screen.count(selected, foreground)
+                      << " normal=" << screen.count(unselected, foreground) << " header=" << screen.count(header, foreground)
                       << " preview=" << screen.count(content, foreground) << " code=" << screen.count(content, code)
                       << " quote=" << screen.count(content, quoteColor) << " link=" << screen.count(content, hyperlink)
                       << " link_lines=" << links.size() << std::endl;
@@ -529,8 +553,109 @@ std::vector<POINT> verifyColors(HWND panel, HWND list, HWND preview, const Windo
     return links;
 }
 
+void verifyTabLabels(HWND panel, HWND list, const WindowId& a, const WindowId& b,
+                     const fs::path& runDir, const Win32Backend& backend) {
+    const auto aTitle = backend.title(a);
+    const auto bTitle = backend.title(b);
+    const auto aButton = findRow(list, aTitle).button;
+    const auto bButton = findRow(list, bTitle).button;
+    require(aButton != bButton && tabSelected(bButton), "same filenames keep distinct native and selected rows");
+    IAccessible* accessible{};
+    require(SUCCEEDED(AccessibleObjectFromWindow(aButton, static_cast<DWORD>(OBJID_CLIENT), IID_IAccessible,
+                                                reinterpret_cast<void**>(&accessible))) && accessible,
+            "wrapped native button exposes accessibility information");
+    VARIANT self{};
+    self.vt = VT_I4;
+    self.lVal = CHILDID_SELF;
+    BSTR accessibleName{};
+    const auto named = SUCCEEDED(accessible->get_accName(self, &accessibleName)) && accessibleName && accessibleName == aTitle;
+    SysFreeString(accessibleName);
+    accessible->Release();
+    require(named, "accessible name contains the complete original path");
+
+    const auto dpi = GetDpiForWindow(panel);
+    const bool aFirst = bounds(aButton).top < bounds(bButton).top;
+    const auto firstButton = aFirst ? aButton : bButton;
+    const auto lastButton = aFirst ? bButton : aButton;
+    const auto& firstEditor = aFirst ? a : b;
+    const auto& lastEditor = aFirst ? b : a;
+    const int wideHeight = bounds(aButton).height();
+    require(button(panel, maxButton) && until([&] { return listArea(list).height() > 1000; }), "maximize both long tabs into view");
+    for (int i = 0; i < 3; ++i) PostMessageW(panel, WM_COMMAND, 109, 0); // Narrower
+    require(until([&] { return frame(panel).width() == pixels(140, dpi) && bounds(aButton).height() > wideHeight; }),
+            "narrow width reflows each tab and increases its measured height");
+    movePointer(center(frame(b.hwnd)));
+
+    const auto checkColors = [&](Appearance appearance, const wchar_t* image) {
+        const auto colors = palette(appearance);
+        ScreenPixels screen;
+        int nameLines = 0, dirLines = 0, firstHighlight = 0, lastHighlight = 0, dividerLines = 0;
+        const bool ready = until([&] {
+            const auto viewport = listArea(list);
+            auto first = bounds(firstButton), last = bounds(lastButton);
+            first.right = last.right = viewport.right;
+            if (first.top < viewport.top || last.bottom > viewport.bottom) return false;
+            const Rect region{first.left, first.top, first.right, last.bottom};
+            screen = capture(region);
+            const auto rowPixels = capture(first);
+            nameLines = static_cast<int>(rowPixels.textLines(colors.text.value()).size());
+            dirLines = static_cast<int>(rowPixels.textLines(colors.secondary.value()).size());
+            firstHighlight = screen.count(first, colors.link.value());
+            lastHighlight = screen.count(last, colors.link.value());
+            dividerLines = 0;
+            for (int y = first.bottom - 3; y <= first.bottom + 1; ++y) {
+                const Rect line{first.left, y, first.right, y + 1};
+                if (screen.count(line, colors.border.value()) >= first.width() * 4 / 5) ++dividerLines;
+            }
+            return nameLines >= 3 && dirLines >= 2 && firstHighlight > 10 && lastHighlight > 10 && dividerLines == 1;
+        }, 3500);
+        require(!screen.bgr.empty() && screen.save(runDir / image), "capture the actual native wrapped rows");
+        if (!ready) std::cout << "filename_lines=" << nameLines << " directory_lines=" << dirLines << " accents=" <<
+              firstHighlight << '/' << lastHighlight << " divider_lines=" << dividerLines << '\n';
+        require(ready, "filename and directory wrap, differing directory is accented, and a 1px divider separates the rows");
+        require(contrast(colors.link.value(), colors.canvas.value()) >= 4.5 &&
+                contrast(colors.link.value(), colors.selection.value()) >= 4.5 &&
+                contrast(colors.secondary.value(), colors.selection.value()) >= 4.5,
+                "actual directory colors have readable contrast in a selected row");
+    };
+    checkColors(Appearance::Light, L"tab-labels-light.bmp");
+    require(returnToEditor(b) && PostMessageW(b.hwnd, WM_COMMAND, 40479, 0), "activate the fixture's native dark theme");
+    checkColors(Appearance::Dark, L"tab-labels-dark.bmp");
+    require(PostMessageW(b.hwnd, WM_COMMAND, 40478, 0), "restore the light theme in the test fixture");
+    passed("TC-34 wraps both fields and paints same-name directory highlights and dividers in light and dark");
+
+    require(click(lastButton, center(bounds(lastButton))) && until([&] { return editorFocused(lastEditor) && tabSelected(lastButton); }),
+            "select the later same-name document before scrolling back to the first");
+    require(button(panel, maxButton) && until([&] { return bounds(firstButton).height() > listArea(list).height(); }),
+            "a long tab is taller than the restored viewport");
+    listQuery(list, WM_VSCROLL, SB_TOP);
+    const auto viewport = listArea(list);
+    require(bounds(firstButton).top == viewport.top, "first long tab begins at the top of the list");
+    listQuery(list, WM_VSCROLL, SB_LINEDOWN);
+    require(bounds(firstButton).top < viewport.top && bounds(firstButton).bottom > viewport.top,
+            "line scroll moves within the same long tab");
+    for (int i = 0; bounds(firstButton).bottom > viewport.bottom && i < 30; ++i) listQuery(list, WM_VSCROLL, SB_LINEDOWN);
+    const auto tail = bounds(firstButton);
+    require(tail.bottom > viewport.top && tail.bottom <= viewport.bottom && tabSelected(lastButton),
+            "the directory tail scrolls into view before the selected item changes");
+    require(capture(viewport).save(runDir / L"tab-labels-scroll-tail.bmp"), "capture the visible directory tail");
+    const POINT lowerPart{tail.left + pixels(18, dpi), tail.bottom - pixels(8, dpi)};
+    require(click(firstButton, lowerPart) && until([&] { return editorFocused(firstEditor) && tabSelected(firstButton); }),
+            "clicking the lower directory part activates the right Notepad4 window");
+    require(clickLink(firstButton, lowerPart, true, false) && until([&] { return backend.menuOpen(panel); }),
+            "right-click on a wrapped directory opens its row context menu");
+    require(key(panel, VK_ESCAPE) && until([&] { return !backend.menuOpen(panel); }), "dismiss the native row menu");
+    require(PostMessageW(lastEditor.hwnd, WM_CLOSE, 0, 0) && until([&] { return !IsWindow(lastEditor.hwnd) && tabCount(list) == 1; }),
+            "close the other isolated same-name document normally");
+    require(until([&] {
+        const auto sample = capture(listArea(list));
+        return !sample.bgr.empty() && sample.count(listArea(list), palette(Appearance::Light).link.value()) == 0;
+    }), "a unique remaining document loses its difference highlight");
+    passed("TC-35 pixel scrolling, full-row activation and context menu, highlight removed after peer closes");
+}
+
 int run(const fs::path& exe, const fs::path& source, const fs::path& host, const fs::path& runDir,
-        bool performance, bool record, bool geometry, bool saveAs, bool markdown, bool trayThemeLinks) {
+        bool performance, bool record, bool geometry, bool saveAs, bool markdown, bool trayThemeLinks, bool wrappedTabs) {
     require(!FindWindowW(sideClass, nullptr), "close any pre-existing Sidebar before validating");
     const auto editor = stage(source, runDir / L"editor", L"Notepad4.exe");
     const auto otherEditor = stage(source, runDir / L"other-editor", L"Notepad4.exe");
@@ -539,20 +664,27 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     Win32Backend backend;
     LoopbackPage web;
     fs::path localFile;
-    if (trayThemeLinks) {
+    if (trayThemeLinks || wrappedTabs) {
         document(editor.parent_path(), L"Notepad4.ini", "[Notepad4]\r\n[Settings]\r\n[Settings2]\r\nShellUseSystemMRU=0\r\n");
-        const auto traySidebar = stage(exe, runDir / L"tray-sidebar", L"Notepad4Sidebar.exe");
-        verifyTray(fixtures, backend, traySidebar, editor, host, runDir);
-        require(web.listen(), "start a loopback-only HTTP fixture");
         document(editor.parent_path(), L"Notepad4 DarkTheme.ini", "[Global Styles]\r\n"
                  "Default Code Style=font:$(Code); fore:#D4D4D4; back:#1E1E1E\r\n"
                  "Default Text Style=font:$(Text); fore:#D4D4D4; back:#1E1E1E\r\n"
                  "[Markdown]\r\nCode Block=back:#303030; eolfilled\r\n"
                  "Block Quote=fore:#F6D89C; back:#333B38; eolfilled\r\n");
+    }
+    if (trayThemeLinks) {
+        const auto traySidebar = stage(exe, runDir / L"tray-sidebar", L"Notepad4Sidebar.exe");
+        verifyTray(fixtures, backend, traySidebar, editor, host, runDir);
+        require(web.listen(), "start a loopback-only HTTP fixture");
         localFile = document(runDir / L"docs", L"链接 目标.txt", "Explorer link fixture\r\n");
     }
-    const auto aFile = document(runDir / L"docs", L"sidebar-alpha.txt", "alpha\r\n");
-    const auto bFile = trayThemeLinks
+    const std::wstring longName = L"README-项目说明与接口文档😀-" + std::wstring(36, L'W') + L"-文件名末尾.md";
+    const auto aFile = wrappedTabs
+        ? document(runDir / L"labels" / L"North_甲方_workspace" / L"共同尾目录-完整显示", longName.c_str(), "north\r\n")
+        : document(runDir / L"docs", L"sidebar-alpha.txt", "alpha\r\n");
+    const auto bFile = wrappedTabs
+        ? document(runDir / L"labels" / L"South_乙方_workspace" / L"共同尾目录-完整显示", longName.c_str(), "south\r\n")
+        : trayThemeLinks
         ? document(runDir / L"docs", L"sidebar-beta.MD", "# 本地标题 😀 HHHHH\r\n\r\n**bold fixture BBBBB**\r\n\r\n"
                    "> Quote QQQQQ\r\n\r\n```text\r\nCode CCCCC\r\n```\r\n\r\n"
                    "[Browser website WWWWW](" + web.url() + ")\r\n\r\n"
@@ -563,10 +695,11 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     const auto outside = awaitEditor(backend, otherEditor, fixtures.start(otherEditor, L"/n", true).id);
     const auto a = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(aFile), true).id);
     const auto b = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(bFile), true).id);
-    require(backend.title(a.id).find(L"sidebar-alpha.txt") != std::wstring::npos &&
+    require(backend.title(a.id).find(aFile.filename().native()) != std::wstring::npos &&
             backend.title(b.id).find(bFile.filename().native()) != std::wstring::npos, "open exact fixture documents");
-    require(backend.move(a.id, {320, 210, 1120, 790}) && backend.move(b.id, {410, 240, 1260, 840}) && until([&] {
-        return sameFrame(frame(a.id.hwnd), {320, 210, 1120, 790}) && sameFrame(frame(b.id.hwnd), {410, 240, 1260, 840});
+    const Rect bStart{410, 240, 1260, wrappedTabs ? 606 : 840};
+    require(backend.move(a.id, {320, 210, 1120, 790}) && backend.move(b.id, bStart) && until([&] {
+        return sameFrame(frame(a.id.hwnd), {320, 210, 1120, 790}) && sameFrame(frame(b.id.hwnd), bStart);
     }), "set distinct pre-management positions");
     const Rect originalA = frame(a.id.hwnd), originalB = frame(b.id.hwnd), originalOutside = frame(outside.id.hwnd);
     const auto monitor = monitorOf(b.id.hwnd);
@@ -584,10 +717,10 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     HWND list{};
     const bool ready = until([&] {
         list = GetDlgItem(panel, listControl);
-        return list && listQuery(list, LVM_GETITEMCOUNT) == 2 && sameFrame(frame(a.id.hwnd), frame(b.id.hwnd));
+        return list && tabCount(list) == 2 && sameFrame(frame(a.id.hwnd), frame(b.id.hwnd));
     });
     if (!ready) {
-        std::cout << "sidebar rows=" << (list ? listQuery(list, LVM_GETITEMCOUNT) : -1)
+        std::cout << "sidebar rows=" << (list ? tabCount(list) : -1)
                   << " expected image windows=" << backend.discover(editor.native()).windows.size()
                   << " visible=" << IsWindowVisible(panel) << std::endl;
         showRect("alpha", frame(a.id.hwnd));
@@ -598,11 +731,15 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     passed("TC-01 existing windows, exact executable path, background-window alignment");
 
     require(until([&] { return IsWindowVisible(panel) != FALSE; }), "sidebar visible with editor foreground");
+    if (wrappedTabs) {
+        verifyTabLabels(panel, list, a.id, b.id, runDir, backend);
+        return 0;
+    }
     const auto clickTab = [&](std::wstring_view name, const WindowId& target) {
         const auto row = findRow(list, name);
         const auto start = GetTickCount64();
-        require(click(list, row.point), "click unobscured native sidebar row");
-        require(until([&] { return editorFocused(target) && listQuery(list, LVM_GETNEXTITEM, static_cast<WPARAM>(-1), LVNI_SELECTED) == row.index; }, 900),
+        require(click(row.button, row.point), "click unobscured native sidebar row");
+        require(until([&] { return editorFocused(target) && tabSelected(row.button); }, 900),
                 "clicked row reaches real editor focus and selection");
         return GetTickCount64() - start;
     };
@@ -642,7 +779,10 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
             std::uint32_t nativeColor{}, sideColor{};
             const bool changed = PostMessageW(b.id.hwnd, WM_COMMAND, command, 0) && until([&] {
                 nativeColor = static_cast<std::uint32_t>(listQuery(scintilla, 2482, 0));
-                sideColor = static_cast<std::uint32_t>(listQuery(list, LVM_GETTEXTCOLOR));
+                const auto activeRow = bounds(findRow(list, L"sidebar-beta").button);
+                const auto painted = capture(activeRow);
+                const auto color = palette(style).text.value();
+                sideColor = painted.count(activeRow, color) >= 5 ? color : 0;
                 return editorAppearance(nativeColor) == style && sideColor == palette(style).text.value();
             }, 2400);
             if (!changed) std::cout << "theme command=" << command << " native_background=" << std::hex << nativeColor
@@ -767,7 +907,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
         while (large.size() < 160 * 1024) large += "Paragraph with **bold** and `formatting` for the live preview performance check.\r\n\r\n";
         const auto largeFile = document(runDir / L"docs", L"large.md", large);
         const auto largeEditor = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(largeFile), true).id);
-        require(until([&] { return listQuery(list, LVM_GETITEMCOUNT) == 3; }), "large document joins as a separate editor");
+        require(until([&] { return tabCount(list) == 3; }), "large document joins as a separate editor");
         clickTab(L"large.md", largeEditor.id);
         require(until([&] { return hasPreviewText(L"large-only-marker") && previewText().find(L"live-19") == std::wstring::npos; }, 2800),
                 "large Markdown has the current tab content");
@@ -804,14 +944,14 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
         require(key(largeEditor.id.hwnd, 'S', VK_CONTROL) && until([&] { return fileContains(largeFile, "large-edit-5"); }),
                 "save only the isolated large fixture for cleanup");
         PostMessageW(largeEditor.id.hwnd, WM_CLOSE, 0, 0);
-        require(until([&] { return !IsWindow(largeEditor.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 2; }), "closed Markdown window leaves the group");
+        require(until([&] { return !IsWindow(largeEditor.id.hwnd) && tabCount(list) == 2; }), "closed Markdown window leaves the group");
         const auto oversizeFile = document(runDir / L"docs", L"oversize.md", std::string(320 * 1024, 'x'));
         const auto oversize = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(oversizeFile), true).id);
-        require(until([&] { return listQuery(list, LVM_GETITEMCOUNT) == 3; }), "oversize fixture opens");
+        require(until([&] { return tabCount(list) == 3; }), "oversize fixture opens");
         clickTab(L"oversize.md", oversize.id);
         require(until([&] { return hasPreviewText(L"256 KiB"); }), "oversize input has explicit status instead of unbounded rendering");
         PostMessageW(oversize.id.hwnd, WM_CLOSE, 0, 0);
-        require(until([&] { return !IsWindow(oversize.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 2; }), "oversize fixture closes");
+        require(until([&] { return !IsWindow(oversize.id.hwnd) && tabCount(list) == 2; }), "oversize fixture closes");
         passed("TC-29 large documents, rapid switching, idle resource measurement and size limit");
 
         clickTab(L"sidebar-beta", b.id);
@@ -1058,15 +1198,15 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
             "close dirty editor with sidebar button");
     HWND dialog{};
     require(until([&] { dialog = backend.popup(b.id); return dialog && !IsWindowEnabled(b.id.hwnd); }), "native save confirmation present");
-    require(listQuery(list, LVM_GETITEMCOUNT) == 2 && GetForegroundWindow() == dialog, "dialog is not a tab and keeps foreground");
+    require(tabCount(list) == 2 && GetForegroundWindow() == dialog, "dialog is not a tab and keeps foreground");
     require(key(dialog, VK_ESCAPE) && until([&] { return !IsWindow(dialog) && IsWindowEnabled(b.id.hwnd); }) &&
-            listQuery(list, LVM_GETITEMCOUNT) == 2, "cancel keeps editor and tab");
+            tabCount(list) == 2, "cancel keeps editor and tab");
     Sleep(1050);
     require(button(panel, closeButton) && until([&] { dialog = backend.popup(b.id); return dialog != nullptr; }), "reopen native save dialog once");
     const auto discard = GetDlgItem(dialog, IDNO);
     RECT discardRect{};
     require(discard && GetWindowRect(discard, &discardRect) && click(discard, center(fromWin(discardRect))) &&
-            until([&] { return !IsWindow(b.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 1; }) &&
+            until([&] { return !IsWindow(b.id.hwnd) && tabCount(list) == 1; }) &&
             !fileContains(bFile, "discard-beta"), "native discard closes only the intended fixture");
     passed("TC-04/12 native cancel retains tab, native discard removes it after destruction");
 
@@ -1075,7 +1215,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     const auto unicode = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(unicodeDoc), true).id);
     const auto untitled1 = awaitEditor(backend, editor, fixtures.start(editor, L"/n", true).id);
     const auto untitled2 = awaitEditor(backend, editor, fixtures.start(editor, L"/n", true).id);
-    require(until([&] { return listQuery(list, LVM_GETITEMCOUNT) == 4; }), "newly opened fixtures join automatically");
+    require(until([&] { return tabCount(list) == 4; }), "newly opened fixtures join automatically");
     const auto labelsReady = until([&] {
         const auto untitled = backend.title(untitled1.id);
         if (untitled != backend.title(untitled2.id)) return false;
@@ -1092,7 +1232,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
     }
     PostMessageW(untitled1.id.hwnd, WM_CLOSE, 0, 0);
     PostMessageW(untitled2.id.hwnd, WM_CLOSE, 0, 0);
-    require(until([&] { return !IsWindow(untitled1.id.hwnd) && !IsWindow(untitled2.id.hwnd) && listQuery(list, LVM_GETITEMCOUNT) == 2; }),
+    require(until([&] { return !IsWindow(untitled1.id.hwnd) && !IsWindow(untitled2.id.hwnd) && tabCount(list) == 2; }),
             "two unmodified editors close natively and disappear from the list");
     passed("TC-01/04 new windows and native close");
     if (labelsReady) passed("TC-02 Unicode title and duplicate untitled labels");
@@ -1121,7 +1261,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
             extra.push_back(awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(doc), true).id));
         }
         const auto listAgain = GetDlgItem(panelAgain, listControl);
-        require(until([&] { return listQuery(listAgain, LVM_GETITEMCOUNT) == 20; }), "all 20 Notepad4 fixtures are registered");
+        require(until([&] { return tabCount(listAgain) == 20; }), "all 20 Notepad4 fixtures are registered");
         Sleep(1200);
         extra.push_back(a);
         extra.push_back(unicode);
@@ -1158,6 +1298,7 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
 int wmain(int argc, wchar_t** argv) {
     if (argc < 5) return 2;
     bool performance = false, record = false, geometry = false, saveAs = false, markdown = false, trayThemeLinks = false;
+    bool wrappedTabs = false;
     for (int i = 5; i < argc; ++i) {
         const std::wstring_view option(argv[i]);
         if (option == L"--performance") performance = true;
@@ -1166,6 +1307,7 @@ int wmain(int argc, wchar_t** argv) {
         else if (option == L"--save-as") saveAs = true;
         else if (option == L"--markdown") markdown = true;
         else if (option == L"--tray-theme-links") trayThemeLinks = true;
+        else if (option == L"--tab-labels") wrappedTabs = true;
         else return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
@@ -1174,7 +1316,7 @@ int wmain(int argc, wchar_t** argv) {
     try {
         result = run(fs::absolute(argv[1]).make_preferred(), fs::absolute(argv[2]).make_preferred(),
                      fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(),
-                     performance, record, geometry, saveAs, markdown, trayThemeLinks);
+                     performance, record, geometry, saveAs, markdown, trayThemeLinks, wrappedTabs);
     } catch (const std::exception& error) {
         std::cout << "FAIL " << error.what() << std::endl;
     }

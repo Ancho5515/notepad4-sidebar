@@ -1,6 +1,7 @@
 #include "group.h"
 #include "preview.h"
 #include "startup.h"
+#include "tab_list.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
@@ -22,7 +23,7 @@ constexpr UINT eventsMessage = WM_APP + 1, trayMessage = WM_APP + 2, setupMessag
 constexpr UINT_PTR tickTimer = 1, scanTimer = 2, themeTimer = 3;
 constexpr UINT themeRefreshMs = 750;
 enum Command : UINT {
-    Maximize = 101, Minimize, Options, TabList, CloseTab, Refresh, ChooseEditor,
+    Maximize = 101, Minimize, Options, Tabs, CloseTab, Refresh, ChooseEditor,
     Wider, Narrower, Pause, DetachTab, DetachAll, Present, Quit, Markdown, LoginStartup, PathChoice = 1000
 };
 
@@ -61,7 +62,7 @@ public:
 private:
     static LRESULT CALLBACK procedure(HWND window, UINT message, WPARAM w, LPARAM l);
     LRESULT message(UINT message, WPARAM w, LPARAM l);
-    void createControls();
+    bool createControls();
     void refreshFont();
     void placeControls();
     void render();
@@ -74,12 +75,10 @@ private:
     void updateAppearance(bool inGroup);
     void applyAppearance(Appearance appearance);
     LRESULT drawButton(const NMCUSTOMDRAW& draw) const;
-    LRESULT drawTabs(const NMLVCUSTOMDRAW& draw) const;
     void present();
     bool ownForeground() const;
-    std::uint64_t rowKey(int index) const;
 
-    HWND window_{}, title_{}, max_{}, min_{}, options_{}, markdown_{}, list_{}, close_{}, status_{};
+    HWND window_{}, title_{}, max_{}, min_{}, options_{}, markdown_{}, close_{}, status_{};
     HFONT font_{};
     UINT taskbarCreated_{};
     NOTIFYICONDATAW tray_{};
@@ -89,12 +88,12 @@ private:
     GroupController group_;
     WinEventObserver observer_;
     PreviewWindow preview_;
+    TabList tabs_;
     Win32Backend themeBackend_;
     std::optional<WindowId> themeEditor_;
     Appearance systemAppearance_ = systemAppearance(), appearance_ = Appearance::Light;
     ULONGLONG lastThemeQuery_{};
     ULONG_PTR themeToken_{};
-    std::vector<Tab> rows_;
     std::wstring currentStatus_;
     std::uint64_t hideAt_ = 0;
     HWND layerAnchor_{};
@@ -128,7 +127,7 @@ LRESULT CALLBACK SidebarWindow::procedure(HWND window, UINT message, WPARAM w, L
     return self ? self->message(message, w, l) : DefWindowProcW(window, message, w, l);
 }
 
-void SidebarWindow::createControls() {
+bool SidebarWindow::createControls() {
     const auto child = [&](const wchar_t* cls, const wchar_t* label, DWORD style, UINT id = 0, DWORD ex = 0) {
         return CreateWindowExW(ex, cls, label, WS_CHILD | WS_VISIBLE | style, 0, 0, 0, 0, window_,
                                reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)), nullptr, nullptr);
@@ -138,26 +137,18 @@ void SidebarWindow::createControls() {
     min_ = child(WC_BUTTONW, L"最小化", WS_TABSTOP, Minimize);
     options_ = child(WC_BUTTONW, L"菜单", WS_TABSTOP, Options);
     markdown_ = child(WC_BUTTONW, L"Markdown 预览", BS_AUTOCHECKBOX | WS_TABSTOP, Markdown);
-    list_ = child(WC_LISTVIEWW, L"文档标签", WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS |
-                  LVS_NOCOLUMNHEADER, TabList, WS_EX_CLIENTEDGE);
-    ListView_SetExtendedListViewStyle(list_, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER | LVS_EX_INFOTIP);
-    LVCOLUMNW column{};
-    column.mask = LVCF_WIDTH;
-    column.cx = 100;
-    ListView_InsertColumn(list_, 0, &column);
+    if (!tabs_.create(window_, Tabs)) return false;
     close_ = child(WC_BUTTONW, L"关闭当前标签", WS_TABSTOP, CloseTab);
     status_ = child(WC_STATICW, L"", SS_LEFT | SS_NOPREFIX);
     refreshFont();
     placeControls();
     applyAppearance(systemAppearance_);
+    return true;
 }
 
 void SidebarWindow::applyAppearance(Appearance appearance) {
     appearance_ = appearance;
-    const auto colors = palette(appearance);
-    ListView_SetBkColor(list_, colors.canvas.value());
-    ListView_SetTextBkColor(list_, colors.canvas.value());
-    ListView_SetTextColor(list_, colors.text.value());
+    tabs_.setAppearance(appearance);
     preview_.setAppearance(appearance);
     RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
 }
@@ -216,42 +207,23 @@ LRESULT SidebarWindow::drawButton(const NMCUSTOMDRAW& draw) const {
     return CDRF_SKIPDEFAULT;
 }
 
-LRESULT SidebarWindow::drawTabs(const NMLVCUSTOMDRAW& draw) const {
-    if (draw.nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-    if (draw.nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
-    const auto index = static_cast<int>(draw.nmcd.dwItemSpec);
-    if (!rowKey(index) || !ListView_GetItemState(list_, index, LVIS_SELECTED)) return CDRF_DODEFAULT;
-    RECT rect{};
-    if (!ListView_GetItemRect(list_, index, &rect, LVIR_BOUNDS)) return CDRF_DODEFAULT;
-    const auto colors = palette(appearance_);
-    const auto dc = draw.nmcd.hdc;
-    FillRect(dc, &rect, colorBrush(dc, colors.selection));
-    const auto oldFont = SelectObject(dc, font_);
-    SetTextColor(dc, colors.text.value());
-    SetBkMode(dc, TRANSPARENT);
-    const int pad = pixels(5, GetDpiForWindow(window_));
-    InflateRect(&rect, -pad, 0);
-    DrawTextW(dc, rows_[index].label.c_str(), -1, &rect, DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER | DT_NOPREFIX);
-    if ((draw.nmcd.uItemState & CDIS_FOCUS) && GetFocus() == list_) DrawFocusRect(dc, &rect);
-    SelectObject(dc, oldFont);
-    return CDRF_SKIPDEFAULT;
-}
-
 void SidebarWindow::refreshFont() {
     NONCLIENTMETRICSW metrics{};
     metrics.cbSize = sizeof(metrics);
-    if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, GetDpiForWindow(window_))) return;
+    const auto dpi = GetDpiForWindow(window_);
+    if (!SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi)) return;
     const auto font = CreateFontIndirectW(&metrics.lfMessageFont);
     if (!font) return;
-    for (const auto control : {title_, max_, min_, options_, markdown_, list_, close_, status_}) {
+    for (const auto control : {title_, max_, min_, options_, markdown_, close_, status_}) {
         SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(font), TRUE);
     }
     if (font_) DeleteObject(font_);
     font_ = font;
+    if (tabs_.window()) tabs_.setFont(metrics.lfMessageFont, dpi);
 }
 
 void SidebarWindow::placeControls() {
-    if (!list_) return;
+    if (!tabs_.window()) return;
     RECT client{};
     GetClientRect(window_, &client);
     const auto dpi = GetDpiForWindow(window_);
@@ -265,50 +237,23 @@ void SidebarWindow::placeControls() {
     MoveWindow(min_, pad + columns + gap, dip(31), columns, height, TRUE);
     MoveWindow(options_, pad + 2 * (columns + gap), dip(31), std::max(0, width - 2 * (columns + gap)), height, TRUE);
     MoveWindow(markdown_, pad + dip(2), dip(62), std::max(0, width - dip(2)), dip(25), TRUE);
-    MoveWindow(list_, pad, listTop, width, listBottom - listTop, TRUE);
-    const int scrollbar = GetSystemMetricsForDpi(SM_CXVSCROLL, dpi);
-    ListView_SetColumnWidth(list_, 0, std::max(0, width - scrollbar - dip(4)));
+    MoveWindow(tabs_.window(), pad, listTop, width, listBottom - listTop, TRUE);
     MoveWindow(close_, pad, listBottom + pad, width, height, TRUE);
     MoveWindow(status_, pad, listBottom + pad + height + gap, width, dip(42), TRUE);
 }
 
 void SidebarWindow::render() {
-    const auto rows = group_.tabs();
+    auto rows = group_.tabs();
     if (rows.empty() && appearance_ != systemAppearance_) applyAppearance(systemAppearance_);
-    if (rows_ != rows) {
-        const int previousTop = ListView_GetTopIndex(list_);
-        SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
-        ListView_DeleteAllItems(list_);
-        rows_ = rows;
-        for (int index = 0; index < static_cast<int>(rows_.size()); ++index) {
-            LVITEMW item{};
-            item.mask = LVIF_TEXT;
-            item.iItem = index;
-            item.pszText = rows_[index].label.data();
-            ListView_InsertItem(list_, &item);
-        }
-        if (previousTop > 0 && previousTop < static_cast<int>(rows_.size())) {
-            ListView_EnsureVisible(list_, previousTop, FALSE);
-        }
-        SendMessageW(list_, WM_SETREDRAW, TRUE, 0);
-        InvalidateRect(list_, nullptr, TRUE);
-    }
-    const auto selected = std::ranges::find(rows_, group_.active(), &Tab::key);
-    const int actual = selected == rows_.end() ? -1 : static_cast<int>(selected - rows_.begin());
-    const int old = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
-    if (old != actual) {
-        if (old >= 0) ListView_SetItemState(list_, old, 0, LVIS_SELECTED);
-        if (actual >= 0) {
-            ListView_SetItemState(list_, actual, LVIS_SELECTED, LVIS_SELECTED);
-            ListView_EnsureVisible(list_, actual, FALSE);
-        }
-    }
+    const auto active = group_.active();
+    const bool hasActive = std::ranges::find(rows, active, &Tab::key) != rows.end();
+    tabs_.update(std::move(rows), active);
     SetWindowTextW(max_, group_.filled() ? L"还原" : L"最大化");
     const BOOL groupControls = !group_.paused() && !group_.minimized() && group_.hasAvailable();
     EnableWindow(max_, groupControls);
     EnableWindow(min_, groupControls);
     EnableWindow(markdown_, !group_.paused());
-    EnableWindow(close_, actual >= 0);
+    EnableWindow(close_, hasActive);
     auto status = group_.status();
     if (status.empty() && hookFailed_) status = L"部分窗口事件不可用，可手动刷新。";
     if (status.empty() && saveFailed_) status = L"无法保存设置，请检查配置目录。";
@@ -388,10 +333,6 @@ void SidebarWindow::step() {
         KillTimer(window_, tickTimer);
         timerArmed_ = false;
     }
-}
-
-std::uint64_t SidebarWindow::rowKey(int index) const {
-    return index >= 0 && index < static_cast<int>(rows_.size()) ? rows_[index].key : 0;
 }
 
 void SidebarWindow::pickEditor() {
@@ -527,7 +468,7 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
     }
     switch (message) {
     case WM_CREATE:
-        createControls();
+        if (!createControls()) return -1;
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
         return 0;
     case setupMessage:
@@ -617,22 +558,10 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
     case WM_NOTIFY: {
         const auto* note = reinterpret_cast<const NMHDR*>(l);
         if (note->code == NM_CUSTOMDRAW) {
-            if (note->hwndFrom == list_) return drawTabs(*reinterpret_cast<const NMLVCUSTOMDRAW*>(l));
             if (note->hwndFrom == max_ || note->hwndFrom == min_ || note->hwndFrom == options_ ||
                 note->hwndFrom == markdown_ || note->hwndFrom == close_) return drawButton(*reinterpret_cast<const NMCUSTOMDRAW*>(l));
         }
-        if (note->hwndFrom != list_) break;
-        if (note->code == NM_CLICK || note->code == NM_RETURN) {
-            const int index = note->code == NM_CLICK ? reinterpret_cast<const NMITEMACTIVATE*>(l)->iItem
-                                                    : ListView_GetNextItem(list_, -1, LVNI_SELECTED);
-            if (const auto key = rowKey(index)) group_.activate(key);
-            step();
-        } else if (note->code == LVN_GETINFOTIPW) {
-            auto* tip = reinterpret_cast<NMLVGETINFOTIPW*>(l);
-            if (rowKey(tip->iItem)) wcsncpy_s(tip->pszText, static_cast<size_t>(tip->cchTextMax),
-                                              rows_[tip->iItem].title.c_str(), _TRUNCATE);
-        }
-        return 0;
+        break;
     }
     case WM_ERASEBKGND: case WM_CTLCOLORSTATIC: {
         const auto dc = reinterpret_cast<HDC>(w);
@@ -649,25 +578,17 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         return 1;
     }
     case WM_CONTEXTMENU: {
-        POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
-        if (reinterpret_cast<HWND>(w) == list_) {
-            if (point.x == -1 && point.y == -1) {
-                const int row = ListView_GetNextItem(list_, -1, LVNI_SELECTED);
-                RECT rect{};
-                if (rowKey(row) && ListView_GetItemRect(list_, row, &rect, LVIR_LABEL)) {
-                    point = {rect.left, rect.bottom};
-                    ClientToScreen(list_, &point);
-                    menu(point, true, rowKey(row));
-                }
-            } else {
-                LVHITTESTINFO hit{};
-                hit.pt = point;
-                ScreenToClient(list_, &hit.pt);
-                if (const auto key = rowKey(ListView_HitTest(list_, &hit))) menu(point, true, key);
-            }
-        } else if (point.x != -1) menu(point, false);
+        const POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
+        if (point.x != -1 && reinterpret_cast<HWND>(w) != tabs_.window()) menu(point, false);
         return 0;
     }
+    case tabActivateMessage:
+        group_.activate(w);
+        step();
+        return 0;
+    case tabMenuMessage:
+        menu({GET_X_LPARAM(l), GET_Y_LPARAM(l)}, true, w);
+        return 0;
     case trayMessage:
         if (trayVersion4_ && LOWORD(l) == WM_CONTEXTMENU) menu({GET_X_LPARAM(w), GET_Y_LPARAM(w)}, false);
         else if (!trayVersion4_ && l == WM_RBUTTONUP) {
@@ -738,7 +659,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         return 0;
     }
 
-    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
+    INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_STANDARD_CLASSES | ICC_WIN95_CLASSES};
     if (!InitCommonControlsEx(&controls)) return 1;
     struct OleApartment {
         HRESULT result = OleInitialize(nullptr);

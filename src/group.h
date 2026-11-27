@@ -1,15 +1,10 @@
 #pragma once
 
 #include "settings.h"
+#include "tab_labels.h"
 #include "win32_backend.h"
 
 namespace sidebar {
-
-struct Tab {
-    std::uint64_t key{};
-    std::wstring title, label;
-    bool operator==(const Tab&) const = default;
-};
 
 struct MarkdownPane {
     MarkdownSource source;

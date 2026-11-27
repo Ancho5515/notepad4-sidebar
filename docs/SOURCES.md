@@ -10,6 +10,7 @@
 - [v26.10r6392 主窗口定义](https://github.com/zufuliu/notepad4/blob/v26.10r6392/src/Notepad4.h)：`WC_NOTEPAD4` 定义为 `Notepad4`。
 - [v26.10r6392 的 Scintilla Win32 实现](https://github.com/zufuliu/notepad4/blob/v26.10r6392/scintilla/win32/ScintillaWin.cxx#L1802-L1837)：`WM_GETTEXT` 返回当前 UTF-16 文本。实测包含未保存内容。
 - [v26.10r6392 的主题切换](https://github.com/zufuliu/notepad4/blob/v26.10r6392/src/Styles.cpp#L1165-L1181) 与 [Notepad4 的 `STYLE_DEFAULT` 定义](https://github.com/zufuliu/notepad4/blob/v26.10r6392/scintilla/include/Scintilla.h#L203-L204)：按编辑区默认样式的背景色跟随明暗。
+- [v26.10r6392 的主窗口标题格式](https://github.com/zufuliu/notepad4/blob/v26.10r6392/src/Notepad4.cpp#L1560-L1639)用于解析文件名、目录和状态标记。
 - [Notepad4Markdown](https://github.com/2kil/Notepad4Markdown)：参考基于编辑内容的刷新合并和过期结果丢弃。
 - [md4c 0.5.3](https://github.com/mity/md4c/tree/release-0.5.3)：Markdown 解析器，MIT 许可，随项目源码固定版本。
 
@@ -28,6 +29,7 @@
 | [SendMessageTimeoutW](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-sendmessagetimeoutw) | 使用有超时的只读消息读取前台 Markdown 编辑控件 |
 | [Rich Edit 文档流](https://learn.microsoft.com/en-us/windows/win32/controls/use-streams) | 通过 `EM_STREAMIN` 将本地生成的 RTF 交给预览窗口 |
 | [Rich Edit 链接通知](https://learn.microsoft.com/en-us/windows/win32/controls/en-link) | 从通知取得鼠标消息和文字范围 |
+| [DirectWrite 文字布局绘制](https://learn.microsoft.com/en-us/windows/win32/api/d2d1/nf-d2d1-id2d1rendertarget-drawtextlayout) | 在换行后的目录文字中按区间设置高亮 |
 | [SHOpenFolderAndSelectItems](https://learn.microsoft.com/en-us/windows/win32/api/shlobj_core/nf-shlobj_core-shopenfolderandselectitems) | 在文件资源管理器定位本地链接目标 |
 | [GetWindowPlacement](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getwindowplacement) | 获取当前显示状态和原生还原信息 |
 | [WINDOWPLACEMENT](https://learn.microsoft.com/en-us/windows/win32/api/winuser/ns-winuser-windowplacement) | 与屏幕定位坐标不同的放置坐标规则 |
