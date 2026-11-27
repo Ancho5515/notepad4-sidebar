@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.25)
-project(Notepad4Sidebar VERSION 0.1.0 LANGUAGES C CXX)
+project(Notepad4Sidebar VERSION 0.1.0 LANGUAGES C CXX RC)
 
 if(NOT WIN32 OR NOT MSVC OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_VS_PLATFORM_NAME STREQUAL "x64")
   message(FATAL_ERROR "Use the Visual Studio 2022 x64 preset.")
@@ -22,7 +22,8 @@ target_compile_definitions(markdown_render PRIVATE MD4C_USE_UTF16)
 target_link_libraries(markdown_render PRIVATE md4c icu)
 
 add_executable(Notepad4Sidebar WIN32 src/sidebar.cpp src/group.cpp src/settings.cpp src/startup.cpp
-               src/win32_backend.cpp src/preview.cpp src/link_target.cpp src/tab_list.cpp src/tab_labels.cpp src/sidebar.manifest)
+               src/win32_backend.cpp src/preview.cpp src/link_target.cpp src/tab_list.cpp src/tab_labels.cpp
+               src/sidebar.rc src/sidebar.manifest)
 target_link_libraries(Notepad4Sidebar PRIVATE markdown_render advapi32 comctl32 comdlg32 d2d1 dwrite dwmapi ole32 oleaut32 shell32 shcore)
 
 include(CTest)

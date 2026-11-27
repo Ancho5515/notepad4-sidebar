@@ -1,5 +1,6 @@
 #include "group.h"
 #include "preview.h"
+#include "resource.h"
 #include "startup.h"
 #include "tab_list.h"
 
@@ -10,6 +11,7 @@
 #include <windowsx.h>
 
 #include <memory>
+#include <type_traits>
 
 namespace sidebar {
 namespace {
@@ -81,6 +83,7 @@ private:
     HWND window_{}, title_{}, max_{}, min_{}, options_{}, markdown_{}, close_{}, status_{};
     HFONT font_{};
     UINT taskbarCreated_{};
+    std::unique_ptr<std::remove_pointer_t<HICON>, decltype(&DestroyIcon)> trayIcon_{nullptr, DestroyIcon};
     NOTIFYICONDATAW tray_{};
     std::filesystem::path directory_;
     std::filesystem::path startupPath_ = loginShortcutPath(), executable_ = executablePath();
@@ -103,7 +106,7 @@ private:
 };
 
 HWND SidebarWindow::create(HINSTANCE instance) {
-    const WNDCLASSEXW wc{sizeof(wc), 0, procedure, 0, 0, instance, LoadIconW(nullptr, IDI_APPLICATION),
+    const WNDCLASSEXW wc{sizeof(wc), 0, procedure, 0, 0, instance, LoadIconW(instance, MAKEINTRESOURCEW(IDI_SIDEBAR)),
                          LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr,
                          windowClass, nullptr};
     if (!RegisterClassExW(&wc)) return nullptr;
@@ -244,12 +247,13 @@ void SidebarWindow::placeControls() {
 
 void SidebarWindow::render() {
     auto rows = group_.tabs();
-    if (rows.empty() && appearance_ != systemAppearance_) applyAppearance(systemAppearance_);
+    const bool hasTabs = !rows.empty();
+    if (!hasTabs && appearance_ != systemAppearance_) applyAppearance(systemAppearance_);
     const auto active = group_.active();
     const bool hasActive = std::ranges::find(rows, active, &Tab::key) != rows.end();
     tabs_.update(std::move(rows), active);
     SetWindowTextW(max_, group_.filled() ? L"还原" : L"最大化");
-    const BOOL groupControls = !group_.paused() && !group_.minimized() && group_.hasAvailable();
+    const BOOL groupControls = !group_.paused() && !group_.minimized() && hasTabs;
     EnableWindow(max_, groupControls);
     EnableWindow(min_, groupControls);
     EnableWindow(markdown_, !group_.paused());
@@ -272,9 +276,9 @@ void SidebarWindow::render() {
             }
         }
     }
-    const bool own = ownForeground() || openMenu_ || dragging_;
-    const bool nearGroup = group_.hasForeground() && !group_.minimized();
-    const bool trayFallback = trayFailed_ && !group_.hasAvailable();
+    const bool own = hasTabs && (ownForeground() || openMenu_ || dragging_);
+    const bool nearGroup = hasTabs && group_.hasForeground() && !group_.minimized();
+    const bool trayFallback = trayFailed_ && !hasTabs;
     const auto now = GetTickCount64();
     if ((own || nearGroup || trayFallback) && !group_.exiting() && !group_.minimized()) {
         hideAt_ = 0;
@@ -290,7 +294,7 @@ void SidebarWindow::render() {
     } else {
         layerAnchor_ = nullptr;
         if (IsWindowVisible(window_)) {
-            if (group_.minimized() || group_.exiting() || (hideAt_ && now >= hideAt_)) {
+            if (!hasTabs || group_.minimized() || group_.exiting() || (hideAt_ && now >= hideAt_)) {
                 ShowWindow(window_, SW_HIDE);
                 hideAt_ = 0;
             } else if (!hideAt_) hideAt_ = now + 140;
@@ -366,7 +370,7 @@ void SidebarWindow::menu(POINT point, bool rowMenu, std::uint64_t tab) {
         entry(CloseTab, L"关闭标签");
         entry(DetachTab, L"解除此窗口管理");
     } else {
-        entry(Present, L"显示 / 恢复");
+        entry(Present, L"显示 / 恢复", group_.hasAvailable());
         AppendMenuW(popup, MF_STRING | (startupPath_.empty() || executable_.empty() ? MF_GRAYED : MF_ENABLED) |
                     (loginStartupEnabled(startupPath_, executable_) ? MF_CHECKED : MF_UNCHECKED), LoginStartup, L"登录时启动");
         entry(Refresh, L"刷新窗口");
@@ -401,7 +405,10 @@ void SidebarWindow::installTray() {
     tray_.uID = 1;
     tray_.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
     tray_.uCallbackMessage = trayMessage;
-    tray_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    HICON icon{};
+    if (SUCCEEDED(LoadIconMetric(GetModuleHandleW(nullptr), MAKEINTRESOURCEW(IDI_SIDEBAR), LIM_SMALL, &icon)))
+        trayIcon_.reset(icon);
+    tray_.hIcon = trayIcon_ ? trayIcon_.get() : reinterpret_cast<HICON>(GetClassLongPtrW(window_, GCLP_HICON));
     wcscpy_s(tray_.szTip, appName);
     trayFailed_ = !Shell_NotifyIconW(NIM_ADD, &tray_);
     trayVersion4_ = false;
@@ -412,7 +419,7 @@ void SidebarWindow::installTray() {
 }
 
 void SidebarWindow::present() {
-    if (group_.exiting()) return;
+    if (group_.exiting() || !group_.hasAvailable()) return;
     ShowWindow(window_, SW_SHOW);
     SetForegroundWindow(window_);
     group_.showOrRestore();

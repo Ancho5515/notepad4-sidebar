@@ -185,3 +185,23 @@ ctest --test-dir build/anchors-x64 -C Release --output-on-failure
 指定文档的 111 处文档内链接中，102 处能匹配解析出的标题，9 处涉及 6 个缺失锚点，例如 `#6-修缝功能`，正文编号为 16。
 
 记录见 `build/validation/anchors-release-20261127-102456-7408/results.txt`，跳转前后的测试截图见同目录 `fixtures/anchors-before.bmp` 和 `fixtures/anchors-after.bmp`。本轮未执行完整程序的托盘与外部链接交互回归，现有侧栏在同一桌面占用单实例入口。
+
+## 应用图标
+
+2026-11-27 在 Windows 11 Pro 25H2 x64（26200.9974）上验证 TC-37。Release 构建成功，CTest 通过 6 项。
+
+- Windows Shell 在 Release EXE 中识别出一组 32 位透明图标，含 16、20、24、32、40、48、64、128 和 256 像素资源。逐帧和源 ICO 对比一致。
+- 在浅色与深色背景上查看 16、24 和 32 像素资源，左侧青绿色标签和右侧文档均可辨认。预览见 `build/icon-design/tray-sizes.png`。
+- 独立测试进程使用同一份侧栏代码和图标资源。在 150% 缩放的实际 Windows 通知区域中注册并绘出了图标，托盘截图见 `build/icon-design/tray-icon.bmp`。100% 与 200% 的托盘未在真实桌面重测。
+
+## 关闭最后一个文档后退回托盘
+
+2026-11-27 在 Windows 11 Pro 25H2 x64（26200.9974）、144 DPI 主屏和原版 Notepad4 v26.10r6392 上验证。Release 构建位于 `build/standby-x64`，CTest 通过 6 项。
+
+| 编号 | 结果 | 真机验证 |
+| --- | --- | --- |
+| TC-30 | 通过 | 侧栏处于前台时关闭最后一个测试文档，标签清空，侧栏自动隐藏且托盘图标仍在。空组执行 `--show` 保持隐藏和当前焦点。重新打开文档后侧栏自动显示。有文档时可恢复最小化的组，关闭最后一个已最小化的窗口后也可重新打开文档。 |
+| TC-31 至 TC-33 | 通过 | 深浅主题文字可读，`Ctrl+右键` 正常打开测试网页及定位本地文件。Markdown 另存为改名换目录后，侧栏和相对链接同步。 |
+| TC-02/12 | 通过 | 原生另存为分别验证同目录改名和同名换目录。标签数量保持一致，原标签同步后仍可切回编辑窗口。 |
+
+使用 Release 目录的 `notepad_tests.exe` 运行 `--tray-theme-links` 和 `--save-as`。记录分别见 `build/validation/empty-sidebar-20261127-110409-21552/tray-results.txt` 和 `build/validation/empty-sidebar-20261127-110409-21552/save-as-results.txt`。

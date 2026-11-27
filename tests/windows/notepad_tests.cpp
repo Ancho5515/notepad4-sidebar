@@ -476,7 +476,7 @@ void verifyTray(Fixtures& fixtures, const Win32Backend& backend, const fs::path&
         std::cout << "Bring Sidebar Startup Fixture to the foreground." << std::endl;
         require(until([&] { return GetForegroundWindow() == backdrop; }, 20000), "startup fixture has foreground");
     }
-    const auto child = fixtures.start(sidebar, L"--portable --editor " + quote(editor));
+    const auto child = fixtures.start(sidebar, L"--portable --diagnostics --editor " + quote(editor));
     const auto panel = awaitWindow(sideClass, child.id);
     const NOTIFYICONIDENTIFIER icon{sizeof(icon), panel, 1, {}};
     RECT trayRect{};
@@ -486,24 +486,54 @@ void verifyTray(Fixtures& fixtures, const Win32Backend& backend, const fs::path&
     const auto duplicate = fixtures.start(sidebar, L"--portable");
     require(WaitForSingleObject(duplicate.handle, 1800) == WAIT_OBJECT_0 && !IsWindowVisible(panel),
             "a second background launch remains silent");
-    require(listQuery(backdrop, WM_APP + 13, child.id) != 0, "foreground fixture authorizes explicit sidebar activation");
-    const auto reveal = fixtures.start(sidebar, L"--show");
-    require(WaitForSingleObject(reveal.handle, 1800) == WAIT_OBJECT_0 && until([&] { return IsWindowVisible(panel); }),
-            "explicit launch shows the existing instance");
-    require(focusBackdrop() && until([&] { return !IsWindowVisible(panel); }),
-            "sidebar returns to standby when an unrelated app has focus");
     const auto file = document(runDir / L"docs", L"tray-editor.txt", "tray startup\r\n");
-    const auto app = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(file), true).id);
-    if (GetForegroundWindow() == backdrop && listQuery(backdrop, WM_APP + 13, GetCurrentProcessId())) SetForegroundWindow(app.id.hwnd);
-    require(until([&] { return editorFocused(app.id) && IsWindowVisible(panel) &&
-                               tabCount(GetDlgItem(panel, listControl)) == 1; }, 4500),
-            "already running sidebar discovers the later Notepad4 window and shows without taking focus");
+    const auto list = GetDlgItem(panel, listControl);
+    require(list != nullptr, "sidebar document list is ready");
+    const auto open = [&] {
+        const auto app = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(file), true).id);
+        if (GetForegroundWindow() == backdrop && listQuery(backdrop, WM_APP + 13, GetCurrentProcessId()))
+            SetForegroundWindow(app.id.hwnd);
+        require(until([&] { return editorFocused(app.id) && IsWindowVisible(panel) && tabCount(list) == 1; }, 4500),
+                "resident sidebar discovers the Notepad4 document and shows without taking focus");
+        return app;
+    };
+    const auto reveal = [&] {
+        require(listQuery(backdrop, WM_APP + 13, child.id) != 0, "foreground fixture authorizes explicit sidebar activation");
+        const auto request = fixtures.start(sidebar, L"--show");
+        require(WaitForSingleObject(request.handle, 1800) == WAIT_OBJECT_0, "show command is forwarded to resident sidebar");
+    };
+    const auto app = open();
+    require(button(panel, minButton) && until([&] { return IsIconic(app.id.hwnd) && !IsWindowVisible(panel); }),
+            "a group with an open document can be minimized to the background");
+    require(focusBackdrop(), "unrelated window receives focus before restore");
+    reveal();
+    require(until([&] { return editorFocused(app.id) && IsWindowVisible(panel) && !IsIconic(app.id.hwnd); }),
+            "explicit show restores a minimized group with an open document");
+    require(until([&] { return click(list, center(bounds(list))); }, 700) &&
+            until([&] { return GetForegroundWindow() == panel; }),
+            "sidebar owns foreground when the last document is closed from its editor");
+    require(backend.close(app.id) && until([&] { return !IsWindow(app.id.hwnd) && tabCount(list) == 0; }),
+            "native Notepad4 close removes the last document");
+    require(until([&] { return !IsWindowVisible(panel); }) && SUCCEEDED(Shell_NotifyIconGetRect(&icon, &trayRect)),
+            "closing the final document hides the foreground sidebar and leaves its tray icon");
+    require(focusBackdrop(), "unrelated window remains available while the group is empty");
+    reveal();
+    require(!until([&] { return IsWindowVisible(panel) || GetForegroundWindow() != backdrop; }, 450),
+            "explicit show cannot reveal an empty sidebar or take foreground");
+    const auto reopened = open();
+    require(button(panel, minButton) && until([&] { return IsIconic(reopened.id.hwnd) && !IsWindowVisible(panel); }),
+            "minimize the reopened document before closing it");
+    require(backend.close(reopened.id) && until([&] { return !IsWindow(reopened.id.hwnd) && tabCount(list) == 0; }),
+            "native close removes the final minimized document");
+    const auto reopenedAfterMinimize = open();
     PostMessageW(panel, WM_CLOSE, 0, 0);
-    require(until([&] { return !IsWindow(panel); }) && IsWindow(app.id.hwnd), "tray app exits without closing Notepad4");
-    PostMessageW(app.id.hwnd, WM_CLOSE, 0, 0);
+    require(until([&] { return !IsWindow(panel); }) && IsWindow(reopenedAfterMinimize.id.hwnd),
+            "tray app exits without closing Notepad4");
+    PostMessageW(reopenedAfterMinimize.id.hwnd, WM_CLOSE, 0, 0);
     PostMessageW(backdrop, WM_CLOSE, 0, 0);
-    require(until([&] { return !IsWindow(app.id.hwnd) && !IsWindow(backdrop); }), "close the isolated standby fixtures");
-    passed("TC-30 real Shell notification icon, silent launch, explicit reveal and late Notepad4 discovery");
+    require(until([&] { return !IsWindow(reopenedAfterMinimize.id.hwnd) && !IsWindow(backdrop); }),
+            "close the isolated standby fixtures");
+    passed("TC-30 last document closes, empty restore stays hidden, reopening after normal and minimized close, group restore");
 }
 
 std::vector<POINT> verifyColors(HWND panel, HWND list, HWND preview, const WindowId& editor, Appearance appearance,
