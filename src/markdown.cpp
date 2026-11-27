@@ -2,6 +2,7 @@
 #include "document_title.h"
 
 #include <md4c.h>
+#include <icu.h>
 extern "C" {
 #include <entity.h>
 }
@@ -9,6 +10,7 @@ extern "C" {
 #include <algorithm>
 #include <array>
 #include <charconv>
+#include <map>
 #include <utility>
 #include <vector>
 
@@ -68,22 +70,46 @@ std::wstring linkText(const MD_ATTRIBUTE& attribute) {
     return result;
 }
 
+std::wstring headingId(std::wstring_view title) {
+    while (!title.empty() && u_isUWhiteSpace(title.front())) title.remove_prefix(1);
+    while (!title.empty() && u_isUWhiteSpace(title.back())) title.remove_suffix(1);
+    std::wstring id;
+    for (std::size_t i = 0; i < title.size();) {
+        UChar32 c{};
+        U16_NEXT(title, i, title.size(), c);
+        if (c == L' ') id += L'-';
+        else if (c == L'-' || c == L'_' || (U_GET_GC_MASK(c) & (U_GC_L_MASK | U_GC_M_MASK | U_GC_N_MASK))) {
+            utf16(static_cast<unsigned>(u_tolower(c)), [&](wchar_t unit) { id += unit; });
+        }
+    }
+    return id;
+}
+
 struct Rtf {
     std::string out = "{\\rtf1\\ansi\\uc1\\deff0"
                       "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}{\\colortbl;";
     std::vector<std::wstring> links;
+    std::vector<std::wstring> headings;
+    std::map<std::wstring, unsigned> usedHeadingIds;
+    std::wstring headingText;
     std::size_t linkUnits = 0;
     struct List { bool ordered; unsigned next; };
     std::vector<List> lists;
     unsigned quotes = 0, columns = 0, paragraphs = 0;
     int tableWidth;
     bool paragraph = false, opensWithBullet = false;
+    bool inHeading = false;
 
     Rtf(int widthDip, Appearance appearance) : tableWidth(std::clamp(widthDip - 36, 160, 4000) * 15) {
         const auto colors = palette(appearance);
         for (auto color : {colors.text, colors.link, colors.secondary, colors.code}) {
             out += "\\red" + std::to_string(color.red) + "\\green" + std::to_string(color.green) +
                    "\\blue" + std::to_string(color.blue) + ';';
+        }
+        out += "}\n{\\stylesheet{\\s0 Normal;}";
+        for (unsigned level = 1; level <= 6; ++level) {
+            out += "{\\s" + std::to_string(level) + "\\outlinelevel" + std::to_string(level - 1) +
+                   " Heading " + std::to_string(level) + ";}";
         }
         out += "}\n";
     }
@@ -113,8 +139,25 @@ struct Rtf {
 
     void entity(std::wstring_view text) {
         const auto codePoints = entityCodePoints(text);
-        if (!codePoints[0]) return literal(text);
-        for (unsigned code : codePoints) if (code) utf16(code, [&](wchar_t c) { literal({&c, 1}); });
+        if (!codePoints[0]) return write(text);
+        for (unsigned code : codePoints) if (code) utf16(code, [&](wchar_t c) { write({&c, 1}); });
+    }
+
+    void write(std::wstring_view text) {
+        if (inHeading) headingText += text;
+        literal(text);
+    }
+
+    void finishHeading() {
+        auto id = headingId(headingText);
+        auto [entry, unique] = usedHeadingIds.try_emplace(id, 0);
+        if (!unique) {
+            do { id = entry->first + L'-' + std::to_wstring(++entry->second); }
+            while (!usedHeadingIds.try_emplace(id, 0).second);
+        }
+        headings.push_back(std::move(id));
+        headingText.clear();
+        inHeading = false;
     }
 
     void finishParagraph() {
@@ -122,11 +165,13 @@ struct Rtf {
         paragraph = opensWithBullet = false;
     }
 
-    void startParagraph() {
+    void startParagraph(unsigned headingLevel = 0) {
         finishParagraph();
         ++paragraphs;
         paragraph = true;
-        out += "\\pard\\sa150\\f0\\fs22\\b0\\i0\\cf";
+        out += "\\pard";
+        if (headingLevel) out += "\\s" + std::to_string(headingLevel);
+        out += "\\sa150\\f0\\fs22\\b0\\i0\\cf";
         out += quotes ? "3" : "1";
         out += "\\li" + std::to_string(360 * std::min<std::size_t>(lists.size() + quotes, 8)) + ' ';
     }
@@ -163,9 +208,11 @@ struct Rtf {
             opensWithBullet = false;
             break;
         case MD_BLOCK_H: {
-            startParagraph();
+            const auto level = static_cast<const MD_BLOCK_H_DETAIL*>(detail)->level;
+            startParagraph(level);
+            inHeading = true;
             constexpr int headingSizes[] = {44, 36, 30, 26, 24, 22};
-            out += "\\sb140\\keepn\\b\\fs" + std::to_string(headingSizes[static_cast<const MD_BLOCK_H_DETAIL*>(detail)->level - 1]) + ' ';
+            out += "\\sb140\\keepn\\b\\fs" + std::to_string(headingSizes[level - 1]) + ' ';
             break;
         }
         case MD_BLOCK_CODE: startParagraph(); out += "\\f1\\fs20\\highlight4 "; break;
@@ -188,7 +235,8 @@ struct Rtf {
         switch (type) {
         case MD_BLOCK_QUOTE: finishParagraph(); --quotes; break;
         case MD_BLOCK_UL: case MD_BLOCK_OL: finishParagraph(); lists.pop_back(); break;
-        case MD_BLOCK_P: case MD_BLOCK_H: case MD_BLOCK_LI: finishParagraph(); break;
+        case MD_BLOCK_H: finishHeading(); finishParagraph(); break;
+        case MD_BLOCK_P: case MD_BLOCK_LI: finishParagraph(); break;
         case MD_BLOCK_CODE: out += "\\highlight0 "; finishParagraph(); break;
         case MD_BLOCK_TH: case MD_BLOCK_TD: out += "\\cell "; break;
         case MD_BLOCK_TR: out += "\\row}\n"; break;
@@ -227,11 +275,14 @@ struct Rtf {
 
     void text(MD_TEXTTYPE type, std::wstring_view text) {
         switch (type) {
-        case MD_TEXT_SOFTBR: out += ' '; break;
-        case MD_TEXT_BR: out += "\\line "; break;
+        case MD_TEXT_SOFTBR: write(L" "); break;
+        case MD_TEXT_BR:
+            if (inHeading) headingText += L' ';
+            out += "\\line ";
+            break;
         case MD_TEXT_NULLCHAR: codeUnit(0xfffd); break;
         case MD_TEXT_ENTITY: entity(text); break;
-        default: literal(text); break;
+        default: write(text); break;
         }
     }
 };
@@ -263,7 +314,7 @@ RenderedMarkdown renderMarkdown(std::wstring_view text, int widthDip, Appearance
     };
     if (md_parse(text.empty() ? L"" : text.data(), static_cast<MD_SIZE>(text.size()), &parser, &rtf) != 0) return {};
     rtf.out += '}';
-    return {std::move(rtf.out), std::move(rtf.links)};
+    return {std::move(rtf.out), std::move(rtf.links), std::move(rtf.headings)};
 }
 
 } // namespace sidebar

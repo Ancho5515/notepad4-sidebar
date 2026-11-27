@@ -489,7 +489,8 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         preview_.refresh();
         return 0;
     case linkErrorMessage:
-        group_.notice(L"无法打开此链接。请检查网址、文件路径或 Windows 默认应用。");
+        group_.notice(w == static_cast<WPARAM>(PreviewLinkError::MissingHeading) ? L"预览中找不到链接指向的标题。" :
+                      L"无法打开此链接。请检查网址、文件路径或 Windows 默认应用。");
         step();
         return 0;
     case themeMessage:

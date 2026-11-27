@@ -4,9 +4,12 @@
 #include <richedit.h>
 #include <richole.h>
 #include <tom.h>
+#include <windowsx.h>
 #include <wrl/client.h>
 
+#include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
 #include <memory>
 
@@ -24,7 +27,8 @@ struct LinkLaunch {
 void CALLBACK launchLink(PTP_CALLBACK_INSTANCE, void* context) {
     const std::unique_ptr<LinkLaunch> launch(static_cast<LinkLaunch*>(context));
     const auto apartment = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    if (!openLink(launch->target)) PostMessageW(launch->recipient, launch->errorMessage, 0, 0);
+    if (!openLink(launch->target))
+        PostMessageW(launch->recipient, launch->errorMessage, static_cast<WPARAM>(PreviewLinkError::OpenFailed), 0);
     if (SUCCEEDED(apartment)) CoUninitialize();
 }
 
@@ -35,6 +39,24 @@ DWORD CALLBACK streamRtf(DWORD_PTR cookie, BYTE* bytes, LONG capacity, LONG* wri
     view.remove_prefix(count);
     *written = static_cast<LONG>(count);
     return 0;
+}
+
+bool scrollToHeading(ITextRange& range, std::optional<std::size_t> heading) {
+    if (FAILED(range.SetRange(0, 0))) return false;
+    if (!heading) return SUCCEEDED(range.ScrollIntoView(tomStart));
+    LONG previous = -1, position{}, moved{};
+    do {
+        if (FAILED(range.GetStart(&position)) || position <= previous) break;
+        Microsoft::WRL::ComPtr<ITextPara> paragraph;
+        LONG style{};
+        if (SUCCEEDED(range.GetPara(paragraph.GetAddressOf())) && paragraph && SUCCEEDED(paragraph->GetStyle(&style)) &&
+            style >= tomParaStyleHeading6 && style <= tomParaStyleHeading1) {
+            if (*heading == 0) return SUCCEEDED(range.ScrollIntoView(tomStart));
+            --*heading;
+        }
+        previous = position;
+    } while (SUCCEEDED(range.Move(tomParagraph, 1, &moved)) && moved);
+    return false;
 }
 } // namespace
 
@@ -71,7 +93,7 @@ bool PreviewWindow::create(HWND recipient, UINT message, UINT linkErrorMessage) 
     SendMessageW(content_, EM_SETUNDOLIMIT, 0, 0);
     SendMessageW(content_, EM_AUTOURLDETECT, FALSE, 0);
     const auto mask = SendMessageW(content_, EM_GETEVENTMASK, 0, 0);
-    SendMessageW(content_, EM_SETEVENTMASK, 0, mask | ENM_LINK);
+    SendMessageW(content_, EM_SETEVENTMASK, 0, mask | ENM_LINK | ENM_MOUSEEVENTS);
     SendMessageW(content_, EM_SETEDITSTYLE, SES_NOFOCUSLINKNOTIFY, SES_NOFOCUSLINKNOTIFY);
     SendMessageW(content_, EM_EXLIMITTEXT, 0, markdownByteLimit + 6000);
     applyTextColors();
@@ -95,6 +117,8 @@ void PreviewWindow::show(const MarkdownPane& pane) {
     if (visible_ != next) {
         if (!visible_ || visible_->source != next.source) {
             links_.clear();
+            headings_.clear();
+            leftPress_.reset();
             SetWindowTextW(content_, L"正在更新预览…");
             applyTextColors();
         }
@@ -115,6 +139,8 @@ void PreviewWindow::hide() {
     request(std::nullopt);
     visible_.reset();
     links_.clear();
+    headings_.clear();
+    leftPress_.reset();
     ShowWindow(window_, SW_HIDE);
     SetWindowTextW(content_, L"");
 }
@@ -204,6 +230,8 @@ void PreviewWindow::replaceText(Frame frame) {
     SendMessageW(content_, EM_GETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
     SendMessageW(content_, WM_SETREDRAW, FALSE, 0);
     links_.clear();
+    headings_.clear();
+    leftPress_.reset();
     applyTextColors();
     const wchar_t* status = nullptr;
     if (frame.status == TextStatus::TooLarge) status = L"文档超过 256 KiB，已暂停预览。";
@@ -216,6 +244,7 @@ void PreviewWindow::replaceText(Frame frame) {
         if (stream.dwError) status = L"无法显示 Markdown 预览。";
         else {
             links_ = std::move(frame.rendered.links);
+            headings_ = std::move(frame.rendered.headings);
             SendMessageW(content_, EM_SETSCROLLPOS, 0, reinterpret_cast<LPARAM>(&scroll));
         }
     }
@@ -239,24 +268,24 @@ void PreviewWindow::applyTextColors() {
     SendMessageW(content_, EM_SETCHARFORMAT, SCF_DEFAULT, reinterpret_cast<LPARAM>(&format));
 }
 
-void PreviewWindow::activateLink(LONG start, LONG end) {
+bool PreviewWindow::activateLink(LONG start, LONG end, bool shellGesture) {
     using Microsoft::WRL::ComPtr;
-    if (links_.empty() || !currentDocument()) return;
+    if (links_.empty() || !currentDocument()) return false;
     ComPtr<IRichEditOle> richOle;
     ComPtr<ITextDocument> document;
     ComPtr<ITextRange> range;
     ComPtr<ITextRange2> link;
     if (!SendMessageW(content_, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(richOle.GetAddressOf())) ||
         FAILED(richOle.As(&document)) || FAILED(document->Range(start, end, range.GetAddressOf())) ||
-        FAILED(range.As(&link))) return;
+        FAILED(range.As(&link))) return false;
     BSTR url{};
-    if (FAILED(link->GetURL(&url)) || !url) return;
+    if (FAILED(link->GetURL(&url)) || !url) return false;
     std::wstring_view id(url, SysStringLen(url));
     if (id.size() >= 2 && id.front() == L'"' && id.back() == L'"') {
         id.remove_prefix(1);
         id.remove_suffix(1);
     }
-    std::optional<LinkTarget> target;
+    std::wstring_view href;
     if (id.starts_with(markdownLinkPrefix)) {
         id.remove_prefix(markdownLinkPrefix.size());
         std::size_t index = 0;
@@ -264,17 +293,49 @@ void PreviewWindow::activateLink(LONG start, LONG end) {
             if (c < L'0' || c > L'9' || index >= links_.size()) { index = links_.size(); break; }
             index = index * 10 + static_cast<std::size_t>(c - L'0');
         }
-        if (!id.empty() && index < links_.size()) target = resolveLink(links_[index], visible_->source.document);
+        if (!id.empty() && index < links_.size()) href = links_[index];
     }
     SysFreeString(url);
+    if (href.starts_with(L'#')) {
+        const auto fragment = linkFragment(href);
+        if (fragment) {
+            if (fragment->empty() && scrollToHeading(*range.Get(), std::nullopt)) return true;
+            const auto heading = std::ranges::find(headings_, *fragment);
+            if (!fragment->empty() && heading != headings_.end() &&
+                scrollToHeading(*range.Get(), static_cast<std::size_t>(heading - headings_.begin()))) return true;
+        }
+        PostMessageW(recipient_, linkErrorMessage_, static_cast<WPARAM>(PreviewLinkError::MissingHeading), 0);
+        return true;
+    }
+    if (!shellGesture) return false;
+    auto target = resolveLink(href, visible_->source.document);
     if (target) {
         auto launch = std::make_unique<LinkLaunch>(LinkLaunch{std::move(*target), recipient_, linkErrorMessage_});
         if (TrySubmitThreadpoolCallback(launchLink, launch.get(), nullptr)) {
             launch.release();
-            return;
+            return true;
         }
     }
-    PostMessageW(recipient_, linkErrorMessage_, 0, 0);
+    PostMessageW(recipient_, linkErrorMessage_, static_cast<WPARAM>(PreviewLinkError::OpenFailed), 0);
+    return true;
+}
+
+bool PreviewWindow::clickAnchor(UINT mouseMessage, WPARAM keys, LPARAM location) {
+    // An unfocused Rich Edit does not consistently send EN_LINK for plain left clicks.
+    if (mouseMessage != WM_LBUTTONDOWN && mouseMessage != WM_LBUTTONUP) return false;
+    POINTL point{GET_X_LPARAM(location), GET_Y_LPARAM(location)};
+    const bool plain = !(keys & (MK_CONTROL | MK_SHIFT));
+    if (mouseMessage == WM_LBUTTONDOWN) {
+        leftPress_ = plain ? std::optional{point} : std::nullopt;
+        return false;
+    }
+    const auto press = std::exchange(leftPress_, std::nullopt);
+    if (!plain || !press || links_.empty()) return false;
+    const auto dpi = GetDpiForWindow(content_);
+    if (std::abs(point.x - press->x) >= GetSystemMetricsForDpi(SM_CXDRAG, dpi) ||
+        std::abs(point.y - press->y) >= GetSystemMetricsForDpi(SM_CYDRAG, dpi)) return false;
+    const auto position = static_cast<LONG>(SendMessageW(content_, EM_CHARFROMPOS, 0, reinterpret_cast<LPARAM>(&point)));
+    return position >= 0 && activateLink(position, position + 1, false);
 }
 
 void PreviewWindow::sizeControls() {
@@ -327,12 +388,14 @@ LRESULT PreviewWindow::message(HWND window, UINT message, WPARAM w, LPARAM l) {
     }
     if (message == WM_NOTIFY) {
         const auto* note = reinterpret_cast<const NMHDR*>(l);
+        if (note->hwndFrom == content_ && note->code == EN_MSGFILTER) {
+            const auto& input = *reinterpret_cast<const MSGFILTER*>(l);
+            if (clickAnchor(input.msg, input.wParam, input.lParam)) return 1;
+        }
         if (note->hwndFrom == content_ && note->code == EN_LINK) {
             const auto& link = *reinterpret_cast<const ENLINK*>(l);
-            if (link.msg == WM_RBUTTONUP && (link.wParam & MK_CONTROL)) {
-                activateLink(link.chrg.cpMin, link.chrg.cpMax);
-                return 1;
-            }
+            const bool shellGesture = link.msg == WM_RBUTTONUP && (link.wParam & MK_CONTROL);
+            if (shellGesture && activateLink(link.chrg.cpMin, link.chrg.cpMax, true)) return 1;
         }
     }
     return DefWindowProcW(window, message, w, l);

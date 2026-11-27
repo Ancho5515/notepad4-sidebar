@@ -20,6 +20,13 @@ int main() {
         return link && link->kind == kind && link->value == value;
     };
 
+    check(linkFragment(L"#81-设置亮度") == L"81-设置亮度" &&
+          linkFragment(L"#%E6%A6%82%E8%BF%B0") == L"概述" &&
+          linkFragment(L"#") == L"", "internal fragments accept Unicode, UTF-8 escapes and document top");
+    check(!linkFragment(L"#%zz") && !linkFragment(L"#%00") && !linkFragment(L"#%C0%AF") &&
+          !linkFragment(L"page.md#heading") && !linkFragment(L"http://example.invalid/#heading"),
+          "only valid fragments of the current document navigate in the preview");
+
     check(resolves(L"HTTPS://example.invalid/page?a=1&b=%20#part", L"notes.md", LinkKind::Web,
                    L"HTTPS://example.invalid/page?a=1&b=%20#part"), "web link retains its query and fragment");
     check(resolves(L"http://127.0.0.1:8123/", {}, LinkKind::Web, L"http://127.0.0.1:8123/"),

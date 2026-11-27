@@ -45,12 +45,12 @@ int hex(wchar_t c) {
     return -1;
 }
 
-std::optional<std::wstring> decodePath(std::wstring_view text) {
-    std::wstring path;
-    path.reserve(text.size());
+std::optional<std::wstring> decodePercentEscapes(std::wstring_view text) {
+    std::wstring decoded;
+    decoded.reserve(text.size());
     for (std::size_t i = 0; i < text.size();) {
         if (text[i] != L'%') {
-            path += text[i++];
+            decoded += text[i++];
             continue;
         }
         std::string bytes;
@@ -64,11 +64,11 @@ std::optional<std::wstring> decodePath(std::wstring_view text) {
         const auto count = static_cast<int>(bytes.size());
         const int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), count, nullptr, 0);
         if (!length) return std::nullopt;
-        const auto offset = path.size();
-        path.resize(offset + length);
-        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), count, path.data() + offset, length);
+        const auto offset = decoded.size();
+        decoded.resize(offset + length);
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), count, decoded.data() + offset, length);
     }
-    return path;
+    return decoded;
 }
 
 bool validComponent(std::wstring_view component) {
@@ -97,6 +97,13 @@ bool validPath(std::wstring_view path) {
 }
 } // namespace
 
+std::optional<std::wstring> linkFragment(std::wstring_view href) {
+    if (!href.starts_with(L'#') || href.size() >= 32768) return std::nullopt;
+    auto decoded = decodePercentEscapes(href.substr(1));
+    if (decoded && decoded->find(L'\0') != decoded->npos) return std::nullopt;
+    return decoded;
+}
+
 std::optional<LinkTarget> resolveLink(std::wstring_view href, std::wstring_view document) {
     if (href.empty() || href.size() >= 32768 || href.find(L'\0') != href.npos) return std::nullopt;
     if (validWebUrl(href)) return LinkTarget{LinkKind::Web, std::wstring(href)};
@@ -107,7 +114,7 @@ std::optional<LinkTarget> resolveLink(std::wstring_view href, std::wstring_view 
         else if (startsWith(href, L"file://localhost/")) href.remove_prefix(17);
         else return std::nullopt;
     }
-    const auto decoded = decodePath(href);
+    const auto decoded = decodePercentEscapes(href);
     if (!decoded || decoded->empty() || !validPath(*decoded)) return std::nullopt;
     fs::path path(*decoded);
     if (!drivePath(*decoded)) {

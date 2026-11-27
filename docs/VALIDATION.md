@@ -165,3 +165,23 @@ pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -
 | TC-26 至 TC-29 | 复测通过 | 小文档刷新 P95 为 219 ms，160 KiB 文档 P95 为 375 ms。首次回归有一次原生正文已更新、预览在 1300 ms 内未刷新。 |
 
 目录高亮、完整标签和滚动到末尾的截图见 `build/validation/20261127-093052-26764/` 下的 `tab-labels-light.bmp`、`tab-labels-dark.bmp` 和 `tab-labels-scroll-tail.bmp`。另存为和预览回归记录见 `build/validation/20261127-093103-29492/`、`build/validation/20261127-093132-38776/`、`build/validation/20261127-093143-40736/` 和 `build/validation/20261127-093307-29292/` 的 `results.txt`。其他 DPI 下的新标签绘制未进行本次真实验收。
+
+## Markdown 文档内跳转
+
+2026-11-27 在 Windows 11 Pro 25H2 x64（26200.9974）、144 DPI、原版 Notepad4 v26.10r6392 上验证。Release 构建成功，CTest 通过 6 项。真机使用独立的 Notepad4 实例和新版预览组件，现有侧栏继续运行。
+
+```powershell
+cmake --preset windows-x64 -B build/anchors-x64
+cmake --build build/anchors-x64 --config Release -- /m:1 /nodeReuse:false
+ctest --test-dir build/anchors-x64 -C Release --output-on-failure
+.\build\anchors-x64\Release\notepad_tests.exe --markdown-anchors '<原版 Notepad4.exe>' '.\build\validation\anchors-fixture'
+```
+
+| 编号 | 结果 | 真机验证 |
+| --- | --- | --- |
+| TC-36 | 通过 | 实际左键滚到编号中文标题、百分号编码的第二个同名标题和文档顶部，编辑焦点留在 Notepad4。缺失锚点发出提示并保留滚动位置。点击空白、左键点击相对文件链接、拖选文字均不跳转。切换预览为深色后，实测标题文字及背景像素，视口仍在目标章节。 |
+| TC-36 文档副本 | 通过 | 在指定接口文档副本中左键点击目录的「概述」和「设置亮度」，画面分别滚到「1. 概述」和「8.1 设置亮度」。原文 SHA-256 前后一致。 |
+
+指定文档的 111 处文档内链接中，102 处能匹配解析出的标题，9 处涉及 6 个缺失锚点，例如 `#6-修缝功能`，正文编号为 16。
+
+记录见 `build/validation/anchors-release-20261127-102456-7408/results.txt`，跳转前后的测试截图见同目录 `fixtures/anchors-before.bmp` 和 `fixtures/anchors-after.bmp`。本轮未执行完整程序的托盘与外部链接交互回归，现有侧栏在同一桌面占用单实例入口。

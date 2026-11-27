@@ -19,7 +19,7 @@ target_compile_definitions(md4c PRIVATE MD4C_USE_UTF16)
 add_library(markdown_render STATIC src/markdown.cpp)
 target_include_directories(markdown_render PUBLIC src)
 target_compile_definitions(markdown_render PRIVATE MD4C_USE_UTF16)
-target_link_libraries(markdown_render PRIVATE md4c)
+target_link_libraries(markdown_render PRIVATE md4c icu)
 
 add_executable(Notepad4Sidebar WIN32 src/sidebar.cpp src/group.cpp src/settings.cpp src/startup.cpp
                src/win32_backend.cpp src/preview.cpp src/link_target.cpp src/tab_list.cpp src/tab_labels.cpp src/sidebar.manifest)
@@ -56,7 +56,8 @@ if(BUILD_TESTING)
   add_test(NAME win32_backend COMMAND win32_tests "$<TARGET_FILE:WindowTestHost>")
   set_tests_properties(win32_backend PROPERTIES LABELS interactive RUN_SERIAL TRUE TIMEOUT 25)
 
-  add_executable(notepad_tests tests/windows/notepad_tests.cpp tests/windows/desktop_checks.cpp tests/windows/clip.cpp src/win32_backend.cpp)
+  add_executable(notepad_tests tests/windows/notepad_tests.cpp tests/windows/desktop_checks.cpp tests/windows/clip.cpp
+                 src/win32_backend.cpp src/preview.cpp src/link_target.cpp)
   target_include_directories(notepad_tests PRIVATE src)
   target_link_libraries(notepad_tests PRIVATE markdown_render dwmapi advapi32 shcore oleacc oleaut32 ole32 psapi vfw32 shell32 ws2_32)
 endif()
