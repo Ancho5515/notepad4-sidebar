@@ -6,7 +6,9 @@ extern "C" {
 }
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <utility>
 #include <vector>
 
 namespace sidebar {
@@ -40,18 +42,68 @@ std::wstring_view markdownDocument(std::wstring_view caption) {
 
 namespace {
 
+std::array<unsigned, 2> entityCodePoints(std::wstring_view text) {
+    char name[40];
+    if (text.size() < 3 || text.size() >= sizeof(name)) return {};
+    for (std::size_t i = 0; i < text.size(); ++i) name[i] = static_cast<char>(text[i]);
+    if (text.starts_with(L"&#")) {
+        const bool hex = text[2] == L'x' || text[2] == L'X';
+        unsigned value{};
+        const char* const end = name + text.size() - 1;
+        const auto [after, error] = std::from_chars(name + (hex ? 3 : 2), end, value, hex ? 16 : 10);
+        if (error == std::errc{} && after == end) return {value ? value : 0xfffd, 0};
+    } else if (const auto match = entity_lookup(name, text.size())) {
+        return {match->codepoints[0], match->codepoints[1]};
+    }
+    return {};
+}
+
+template<class Emit> void utf16(unsigned value, Emit emit) {
+    if (value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) value = 0xfffd;
+    if (value <= 0xffff) emit(static_cast<wchar_t>(value));
+    else {
+        value -= 0x10000;
+        emit(static_cast<wchar_t>(0xd800 + (value >> 10)));
+        emit(static_cast<wchar_t>(0xdc00 + (value & 0x3ff)));
+    }
+}
+
+std::wstring linkText(const MD_ATTRIBUTE& attribute) {
+    std::wstring result;
+    result.reserve(attribute.size);
+    const std::wstring_view text(attribute.text, attribute.size);
+    for (std::size_t i = 0; attribute.substr_offsets && attribute.substr_offsets[i] < text.size(); ++i) {
+        const auto begin = attribute.substr_offsets[i];
+        const auto part = text.substr(begin, attribute.substr_offsets[i + 1] - begin);
+        if (attribute.substr_types[i] == MD_TEXT_NULLCHAR) result += L'\0';
+        else if (attribute.substr_types[i] == MD_TEXT_ENTITY) {
+            const auto codePoints = entityCodePoints(part);
+            if (!codePoints[0]) result += part;
+            for (unsigned code : codePoints) if (code) utf16(code, [&](wchar_t c) { result += c; });
+        } else result += part;
+    }
+    return result;
+}
+
 struct Rtf {
     std::string out = "{\\rtf1\\ansi\\uc1\\deff0"
-                      "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}"
-                      "{\\colortbl;\\red28\\green35\\blue46;\\red0\\green91\\blue163;"
-                      "\\red85\\green95\\blue108;\\red238\\green242\\blue247;}\n";
+                      "{\\fonttbl{\\f0 Segoe UI;}{\\f1 Consolas;}}{\\colortbl;";
+    std::vector<std::wstring> links;
+    std::size_t linkUnits = 0;
     struct List { bool ordered; unsigned next; };
     std::vector<List> lists;
     unsigned quotes = 0, columns = 0, paragraphs = 0;
     int tableWidth;
     bool paragraph = false, opensWithBullet = false;
 
-    explicit Rtf(int widthDip) : tableWidth(std::clamp(widthDip - 36, 160, 4000) * 15) {}
+    Rtf(int widthDip, Appearance appearance) : tableWidth(std::clamp(widthDip - 36, 160, 4000) * 15) {
+        const auto colors = palette(appearance);
+        for (auto color : {colors.text, colors.link, colors.secondary, colors.code}) {
+            out += "\\red" + std::to_string(color.red) + "\\green" + std::to_string(color.green) +
+                   "\\blue" + std::to_string(color.blue) + ';';
+        }
+        out += "}\n";
+    }
 
     bool tooComplex() const { return out.size() > 2 * 1024 * 1024 || paragraphs > 6000 || columns > 32; }
 
@@ -76,35 +128,10 @@ struct Rtf {
         }
     }
 
-    void codePoint(unsigned value) {
-        if (!value || value > 0x10ffff || (value >= 0xd800 && value <= 0xdfff)) value = 0xfffd;
-        if (value <= 0xffff) {
-            const auto unit = static_cast<wchar_t>(value);
-            literal({&unit, 1});
-        }
-        else {
-            value -= 0x10000;
-            codeUnit(0xd800 + (value >> 10));
-            codeUnit(0xdc00 + (value & 0x3ff));
-        }
-    }
-
     void entity(std::wstring_view text) {
-        char name[40];
-        if (text.size() >= sizeof(name)) return literal(text);
-        for (std::size_t i = 0; i < text.size(); ++i) name[i] = static_cast<char>(text[i]);
-        if (text.starts_with(L"&#")) {
-            const bool hex = text[2] == L'x' || text[2] == L'X';
-            unsigned value{};
-            const char* const end = name + text.size() - 1;
-            const auto [after, error] = std::from_chars(name + (hex ? 3 : 2), end, value, hex ? 16 : 10);
-            if (error == std::errc{} && after == end) return codePoint(value);
-        } else if (const auto match = entity_lookup(name, text.size())) {
-            codePoint(match->codepoints[0]);
-            if (match->codepoints[1]) codePoint(match->codepoints[1]);
-            return;
-        }
-        literal(text);
+        const auto codePoints = entityCodePoints(text);
+        if (!codePoints[0]) return literal(text);
+        for (unsigned code : codePoints) if (code) utf16(code, [&](wchar_t c) { literal({&c, 1}); });
     }
 
     void finishParagraph() {
@@ -187,16 +214,32 @@ struct Rtf {
         }
     }
 
-    void span(MD_SPANTYPE type) {
+    void span(MD_SPANTYPE type, const void* detail) {
         switch (type) {
         case MD_SPAN_EM: out += "{\\i "; break;
         case MD_SPAN_STRONG: out += "{\\b "; break;
         case MD_SPAN_CODE: out += "{\\f1\\highlight4 "; break;
         case MD_SPAN_DEL: out += "{\\strike "; break;
-        case MD_SPAN_A: out += "{\\ul\\cf2 "; break;
+        case MD_SPAN_A: {
+            const auto& href = static_cast<const MD_SPAN_A_DETAIL*>(detail)->href;
+            out += "{\\field{\\*\\fldinst HYPERLINK \"";
+            literal(markdownLinkPrefix);
+            out += std::to_string(links.size()) + "\"}{\\fldrslt{\\ul\\cf2 ";
+            if (href.size && href.size < 32768 && href.size <= markdownByteLimit - linkUnits) {
+                linkUnits += href.size;
+                links.push_back(linkText(href));
+            } else links.emplace_back();
+            break;
+        }
         case MD_SPAN_IMG: out += "{\\i\\cf3 ["; break;
         default: out += '{'; break;
         }
+    }
+
+    void endSpan(MD_SPANTYPE type) {
+        if (type == MD_SPAN_A) out += "}}}";
+        else if (type == MD_SPAN_IMG) out += "]}";
+        else out += '}';
     }
 
     void text(MD_TEXTTYPE type, std::wstring_view text) {
@@ -222,24 +265,22 @@ template<class Operation> int emit(void* state, Operation operation) noexcept {
 
 } // namespace
 
-std::string renderMarkdown(std::wstring_view text, int widthDip) {
+RenderedMarkdown renderMarkdown(std::wstring_view text, int widthDip, Appearance appearance) {
     if (text.size() > markdownByteLimit) return {};
-    Rtf rtf(widthDip);
+    Rtf rtf(widthDip, appearance);
     const MD_PARSER parser{
         0, MD_DIALECT_GITHUB | MD_FLAG_NOHTML,
         [](MD_BLOCKTYPE type, void* detail, void* state) { return emit(state, [&](Rtf& r) { r.enter(type, detail); }); },
         [](MD_BLOCKTYPE type, void*, void* state) { return emit(state, [&](Rtf& r) { r.leave(type); }); },
-        [](MD_SPANTYPE type, void*, void* state) { return emit(state, [&](Rtf& r) { r.span(type); }); },
-        [](MD_SPANTYPE type, void*, void* state) {
-            return emit(state, [&](Rtf& r) { r.out += type == MD_SPAN_IMG ? "]}" : "}"; });
-        },
+        [](MD_SPANTYPE type, void* detail, void* state) { return emit(state, [&](Rtf& r) { r.span(type, detail); }); },
+        [](MD_SPANTYPE type, void*, void* state) { return emit(state, [&](Rtf& r) { r.endSpan(type); }); },
         [](MD_TEXTTYPE type, const MD_CHAR* text, MD_SIZE size, void* state) {
             return emit(state, [&](Rtf& r) { r.text(type, {text, size}); });
         }, nullptr, nullptr
     };
     if (md_parse(text.empty() ? L"" : text.data(), static_cast<MD_SIZE>(text.size()), &parser, &rtf) != 0) return {};
     rtf.out += '}';
-    return std::move(rtf.out);
+    return {std::move(rtf.out), std::move(rtf.links)};
 }
 
 } // namespace sidebar

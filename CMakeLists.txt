@@ -21,9 +21,9 @@ target_include_directories(markdown_render PUBLIC src)
 target_compile_definitions(markdown_render PRIVATE MD4C_USE_UTF16)
 target_link_libraries(markdown_render PRIVATE md4c)
 
-add_executable(Notepad4Sidebar WIN32 src/sidebar.cpp src/group.cpp src/settings.cpp
-               src/win32_backend.cpp src/preview.cpp src/sidebar.manifest)
-target_link_libraries(Notepad4Sidebar PRIVATE markdown_render advapi32 comctl32 comdlg32 dwmapi ole32 shell32 shcore)
+add_executable(Notepad4Sidebar WIN32 src/sidebar.cpp src/group.cpp src/settings.cpp src/startup.cpp
+               src/win32_backend.cpp src/preview.cpp src/link_target.cpp src/sidebar.manifest)
+target_link_libraries(Notepad4Sidebar PRIVATE markdown_render advapi32 comctl32 comdlg32 dwmapi ole32 oleaut32 shell32 shcore)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -35,6 +35,16 @@ if(BUILD_TESTING)
   target_link_libraries(markdown_tests PRIVATE markdown_render)
   add_test(NAME markdown_render COMMAND markdown_tests)
 
+  add_executable(startup_tests tests/windows/startup_tests.cpp src/startup.cpp)
+  target_include_directories(startup_tests PRIVATE src)
+  target_link_libraries(startup_tests PRIVATE shell32 ole32)
+  add_test(NAME startup_shortcut COMMAND startup_tests)
+
+  add_executable(link_target_tests tests/windows/link_target_tests.cpp src/link_target.cpp)
+  target_include_directories(link_target_tests PRIVATE src)
+  target_link_libraries(link_target_tests PRIVATE shell32 ole32)
+  add_test(NAME markdown_link_target COMMAND link_target_tests)
+
   add_executable(WindowTestHost WIN32 tests/windows/host.cpp)
   add_executable(win32_tests tests/windows/backend_tests.cpp src/win32_backend.cpp)
   target_include_directories(win32_tests PRIVATE src)
@@ -42,7 +52,7 @@ if(BUILD_TESTING)
   add_test(NAME win32_backend COMMAND win32_tests "$<TARGET_FILE:WindowTestHost>")
   set_tests_properties(win32_backend PROPERTIES LABELS interactive RUN_SERIAL TRUE TIMEOUT 25)
 
-  add_executable(notepad_tests tests/windows/notepad_tests.cpp tests/windows/clip.cpp src/win32_backend.cpp)
+  add_executable(notepad_tests tests/windows/notepad_tests.cpp tests/windows/desktop_checks.cpp tests/windows/clip.cpp src/win32_backend.cpp)
   target_include_directories(notepad_tests PRIVATE src)
-  target_link_libraries(notepad_tests PRIVATE markdown_render dwmapi advapi32 shcore oleacc oleaut32 ole32 psapi vfw32)
+  target_link_libraries(notepad_tests PRIVATE markdown_render dwmapi advapi32 shcore oleacc oleaut32 ole32 psapi vfw32 shell32 ws2_32)
 endif()

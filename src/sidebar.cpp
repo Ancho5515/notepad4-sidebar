@@ -1,8 +1,10 @@
 #include "group.h"
 #include "preview.h"
+#include "startup.h"
 
 #include <commctrl.h>
 #include <commdlg.h>
+#include <ole2.h>
 #include <shellapi.h>
 #include <windowsx.h>
 
@@ -15,17 +17,43 @@ constexpr wchar_t appName[] = L"Notepad4 Sidebar";
 constexpr wchar_t windowClass[] = L"Notepad4Sidebar.Window";
 constexpr wchar_t instanceName[] = L"Local\\Notepad4Sidebar.Instance";
 constexpr UINT eventsMessage = WM_APP + 1, trayMessage = WM_APP + 2, setupMessage = WM_APP + 3,
-               presentMessage = WM_APP + 4, displayMessage = WM_APP + 5, previewMessage = WM_APP + 6;
-constexpr UINT_PTR tickTimer = 1, scanTimer = 2;
+               presentMessage = WM_APP + 4, displayMessage = WM_APP + 5, previewMessage = WM_APP + 6,
+               themeMessage = WM_APP + 7, linkErrorMessage = WM_APP + 8;
+constexpr UINT_PTR tickTimer = 1, scanTimer = 2, themeTimer = 3;
+constexpr UINT themeRefreshMs = 750;
 enum Command : UINT {
     Maximize = 101, Minimize, Options, TabList, CloseTab, Refresh, ChooseEditor,
-    Wider, Narrower, Pause, DetachTab, DetachAll, Present, Quit, Markdown, PathChoice = 1000
+    Wider, Narrower, Pause, DetachTab, DetachAll, Present, Quit, Markdown, LoginStartup, PathChoice = 1000
 };
+
+Appearance systemAppearance() {
+    DWORD light = 1, bytes = sizeof(light);
+    const auto result = RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                                     L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &light, &bytes);
+    return result == ERROR_SUCCESS && !light ? Appearance::Dark : Appearance::Light;
+}
+
+std::filesystem::path executablePath() {
+    std::wstring path(32768, L'\0');
+    const auto size = GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (!size || size >= path.size()) return {};
+    path.resize(size);
+    return path;
+}
+
+void CALLBACK editorBackgroundReady(HWND, UINT, ULONG_PTR token, LRESULT color) {
+    if (const auto panel = FindWindowW(windowClass, nullptr)) PostMessageW(panel, themeMessage, token, color);
+}
+
+HBRUSH colorBrush(HDC dc, Color color) {
+    SetDCBrushColor(dc, color.value());
+    return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+}
 
 class SidebarWindow {
 public:
-    SidebarWindow(std::filesystem::path directory, Settings settings, bool diagnostics)
-        : directory_(std::move(directory)), group_(std::move(settings), log_) {
+    SidebarWindow(std::filesystem::path directory, Settings settings, bool diagnostics, bool portable)
+        : directory_(std::move(directory)), group_(std::move(settings), log_), portable_(portable) {
         if (diagnostics && !log_.open(directory_)) group_.notice(L"无法写入诊断日志。");
     }
     HWND create(HINSTANCE instance);
@@ -43,6 +71,10 @@ private:
     void pickEditor();
     void menu(POINT point, bool rowMenu, std::uint64_t tab = 0);
     void installTray();
+    void updateAppearance(bool inGroup);
+    void applyAppearance(Appearance appearance);
+    LRESULT drawButton(const NMCUSTOMDRAW& draw) const;
+    LRESULT drawTabs(const NMLVCUSTOMDRAW& draw) const;
     void present();
     bool ownForeground() const;
     std::uint64_t rowKey(int index) const;
@@ -52,21 +84,28 @@ private:
     UINT taskbarCreated_{};
     NOTIFYICONDATAW tray_{};
     std::filesystem::path directory_;
+    std::filesystem::path startupPath_ = loginShortcutPath(), executable_ = executablePath();
     Diagnostics log_;
     GroupController group_;
     WinEventObserver observer_;
     PreviewWindow preview_;
+    Win32Backend themeBackend_;
+    std::optional<WindowId> themeEditor_;
+    Appearance systemAppearance_ = systemAppearance(), appearance_ = Appearance::Light;
+    ULONGLONG lastThemeQuery_{};
+    ULONG_PTR themeToken_{};
     std::vector<Tab> rows_;
     std::wstring currentStatus_;
     std::uint64_t hideAt_ = 0;
     HWND layerAnchor_{};
     bool openMenu_ = false, dragging_ = false, timerArmed_ = false;
-    bool hookFailed_ = false, trayFailed_ = false, saveFailed_ = false;
+    bool hookFailed_ = false, trayFailed_ = false, saveFailed_ = false, themeTimerArmed_ = false;
+    bool trayVersion4_ = false, portable_;
 };
 
 HWND SidebarWindow::create(HINSTANCE instance) {
     const WNDCLASSEXW wc{sizeof(wc), 0, procedure, 0, 0, instance, LoadIconW(nullptr, IDI_APPLICATION),
-                         LoadCursorW(nullptr, IDC_ARROW), GetSysColorBrush(COLOR_BTNFACE), nullptr,
+                         LoadCursorW(nullptr, IDC_ARROW), nullptr, nullptr,
                          windowClass, nullptr};
     if (!RegisterClassExW(&wc)) return nullptr;
     RECT work{};
@@ -110,6 +149,92 @@ void SidebarWindow::createControls() {
     status_ = child(WC_STATICW, L"", SS_LEFT | SS_NOPREFIX);
     refreshFont();
     placeControls();
+    applyAppearance(systemAppearance_);
+}
+
+void SidebarWindow::applyAppearance(Appearance appearance) {
+    appearance_ = appearance;
+    const auto colors = palette(appearance);
+    ListView_SetBkColor(list_, colors.canvas.value());
+    ListView_SetTextBkColor(list_, colors.canvas.value());
+    ListView_SetTextColor(list_, colors.text.value());
+    preview_.setAppearance(appearance);
+    RedrawWindow(window_, nullptr, nullptr, RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN);
+}
+
+void SidebarWindow::updateAppearance(bool inGroup) {
+    const auto next = inGroup ? group_.activeEditor() : std::nullopt;
+    if (!next) {
+        if (themeEditor_) { themeEditor_.reset(); ++themeToken_; }
+        if (themeTimerArmed_) {
+            KillTimer(window_, themeTimer);
+            themeTimerArmed_ = false;
+        }
+        return;
+    }
+    const auto now = GetTickCount64();
+    if (next != themeEditor_ || now - lastThemeQuery_ >= themeRefreshMs) {
+        themeEditor_ = next;
+        lastThemeQuery_ = now;
+        themeBackend_.queryEditorBackground(*next, editorBackgroundReady, ++themeToken_);
+    }
+    if (!themeTimerArmed_) themeTimerArmed_ = SetTimer(window_, themeTimer, themeRefreshMs, nullptr) != 0;
+}
+
+LRESULT SidebarWindow::drawButton(const NMCUSTOMDRAW& draw) const {
+    if (draw.dwDrawStage != CDDS_PREPAINT) return CDRF_DODEFAULT;
+    const auto dc = draw.hdc;
+    const auto control = draw.hdr.hwndFrom;
+    const auto colors = palette(appearance_);
+    const bool checkbox = control == markdown_;
+    RECT text = draw.rc;
+    const int padding = pixels(2, GetDpiForWindow(window_));
+    const auto background = (draw.uItemState & (CDIS_HOT | CDIS_SELECTED)) ? colors.selection : colors.surface;
+    FillRect(dc, &draw.rc, colorBrush(dc, background));
+    if (checkbox) {
+        const int side = pixels(14, GetDpiForWindow(window_));
+        RECT box{text.left + padding, text.top + (text.bottom - text.top - side) / 2,
+                 text.left + padding + side, text.top + (text.bottom - text.top + side) / 2};
+        UINT state = DFCS_BUTTONCHECK | DFCS_FLAT;
+        if (Button_GetCheck(control) == BST_CHECKED) state |= DFCS_CHECKED;
+        if (!IsWindowEnabled(control)) state |= DFCS_INACTIVE;
+        DrawFrameControl(dc, &box, DFC_BUTTON, state);
+        text.left += side + 3 * padding;
+    } else FrameRect(dc, &draw.rc, colorBrush(dc, colors.border));
+    wchar_t label[64]{};
+    GetWindowTextW(control, label, static_cast<int>(std::size(label)));
+    const auto oldFont = SelectObject(dc, font_);
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, (IsWindowEnabled(control) ? colors.text : colors.disabled).value());
+    DrawTextW(dc, label, -1, &text, DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER | DT_NOPREFIX |
+              (checkbox ? DT_LEFT : DT_CENTER));
+    if ((draw.uItemState & CDIS_FOCUS) && !(SendMessageW(control, WM_QUERYUISTATE, 0, 0) & UISF_HIDEFOCUS)) {
+        InflateRect(&text, -padding, -padding);
+        DrawFocusRect(dc, &text);
+    }
+    SelectObject(dc, oldFont);
+    return CDRF_SKIPDEFAULT;
+}
+
+LRESULT SidebarWindow::drawTabs(const NMLVCUSTOMDRAW& draw) const {
+    if (draw.nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+    if (draw.nmcd.dwDrawStage != CDDS_ITEMPREPAINT) return CDRF_DODEFAULT;
+    const auto index = static_cast<int>(draw.nmcd.dwItemSpec);
+    if (!rowKey(index) || !ListView_GetItemState(list_, index, LVIS_SELECTED)) return CDRF_DODEFAULT;
+    RECT rect{};
+    if (!ListView_GetItemRect(list_, index, &rect, LVIR_BOUNDS)) return CDRF_DODEFAULT;
+    const auto colors = palette(appearance_);
+    const auto dc = draw.nmcd.hdc;
+    FillRect(dc, &rect, colorBrush(dc, colors.selection));
+    const auto oldFont = SelectObject(dc, font_);
+    SetTextColor(dc, colors.text.value());
+    SetBkMode(dc, TRANSPARENT);
+    const int pad = pixels(5, GetDpiForWindow(window_));
+    InflateRect(&rect, -pad, 0);
+    DrawTextW(dc, rows_[index].label.c_str(), -1, &rect, DT_SINGLELINE | DT_END_ELLIPSIS | DT_VCENTER | DT_NOPREFIX);
+    if ((draw.nmcd.uItemState & CDIS_FOCUS) && GetFocus() == list_) DrawFocusRect(dc, &rect);
+    SelectObject(dc, oldFont);
+    return CDRF_SKIPDEFAULT;
 }
 
 void SidebarWindow::refreshFont() {
@@ -149,6 +274,7 @@ void SidebarWindow::placeControls() {
 
 void SidebarWindow::render() {
     const auto rows = group_.tabs();
+    if (rows.empty() && appearance_ != systemAppearance_) applyAppearance(systemAppearance_);
     if (rows_ != rows) {
         const int previousTop = ListView_GetTopIndex(list_);
         SendMessageW(list_, WM_SETREDRAW, FALSE, 0);
@@ -203,8 +329,9 @@ void SidebarWindow::render() {
     }
     const bool own = ownForeground() || openMenu_ || dragging_;
     const bool nearGroup = group_.hasForeground() && !group_.minimized();
+    const bool trayFallback = trayFailed_ && !group_.hasAvailable();
     const auto now = GetTickCount64();
-    if ((own || nearGroup) && !group_.exiting() && !group_.minimized()) {
+    if ((own || nearGroup || trayFallback) && !group_.exiting() && !group_.minimized()) {
         hideAt_ = 0;
         const HWND foreground = GetForegroundWindow();
         if (nearGroup && !own && !group_.foregroundIsPopup() && foreground != layerAnchor_) {
@@ -224,6 +351,7 @@ void SidebarWindow::render() {
             } else if (!hideAt_) hideAt_ = now + 140;
         }
     }
+    updateAppearance((own || nearGroup) && !group_.exiting() && !group_.minimized() && !group_.foregroundIsPopup());
     if (!openMenu_ && !dragging_ && (own || nearGroup) && !group_.foregroundIsPopup()) {
         if (const auto pane = group_.markdownPane()) {
             preview_.show(*pane);
@@ -298,6 +426,8 @@ void SidebarWindow::menu(POINT point, bool rowMenu, std::uint64_t tab) {
         entry(DetachTab, L"解除此窗口管理");
     } else {
         entry(Present, L"显示 / 恢复");
+        AppendMenuW(popup, MF_STRING | (startupPath_.empty() || executable_.empty() ? MF_GRAYED : MF_ENABLED) |
+                    (loginStartupEnabled(startupPath_, executable_) ? MF_CHECKED : MF_UNCHECKED), LoginStartup, L"登录时启动");
         entry(Refresh, L"刷新窗口");
         entry(ChooseEditor, L"选择 Notepad4…");
         for (UINT i = 0; i < choices.size(); ++i) entry(PathChoice + i, choices[i].c_str());
@@ -333,9 +463,10 @@ void SidebarWindow::installTray() {
     tray_.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
     wcscpy_s(tray_.szTip, appName);
     trayFailed_ = !Shell_NotifyIconW(NIM_ADD, &tray_);
+    trayVersion4_ = false;
     if (!trayFailed_) {
         tray_.uVersion = NOTIFYICON_VERSION_4;
-        Shell_NotifyIconW(NIM_SETVERSION, &tray_);
+        trayVersion4_ = Shell_NotifyIconW(NIM_SETVERSION, &tray_) != FALSE;
     }
 }
 
@@ -360,11 +491,19 @@ void SidebarWindow::command(UINT id, std::uint64_t tab) {
     case Pause: group_.togglePause(); break;
     case DetachAll: group_.detachAll(); break;
     case Present: present(); break;
+    case LoginStartup: {
+        const bool enable = !loginStartupEnabled(startupPath_, executable_);
+        const bool saved = setLoginStartup(startupPath_, executable_, portable_, enable);
+        const auto status = saved ? (enable ? L"已启用登录时启动。" : L"已关闭登录时启动。") : L"无法更新登录启动快捷方式。";
+        group_.notice(status);
+        if (!saved && !IsWindowVisible(window_)) MessageBoxW(nullptr, status, appName, MB_OK | MB_ICONWARNING);
+        break;
+    }
     case Quit: observer_.stop(); group_.exit(); break;
     case Markdown: {
         const bool checked = Button_GetCheck(markdown_) == BST_CHECKED;
         log_.write(checked ? "markdown_enabled" : "markdown_disabled");
-        if (checked && !preview_.create(window_, previewMessage)) {
+        if (checked && !preview_.create(window_, previewMessage, linkErrorMessage)) {
             Button_SetCheck(markdown_, BST_UNCHECKED);
             group_.notice(L"无法创建 Markdown 预览窗口。");
             log_.write("markdown_view_failed");
@@ -383,13 +522,13 @@ void SidebarWindow::command(UINT id, std::uint64_t tab) {
 LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
     if (message == taskbarCreated_ && taskbarCreated_) {
         installTray();
+        step();
         return 0;
     }
     switch (message) {
     case WM_CREATE:
         createControls();
         taskbarCreated_ = RegisterWindowMessageW(L"TaskbarCreated");
-        PostMessageW(window_, setupMessage, 0, 0);
         return 0;
     case setupMessage:
         log_.write("started");
@@ -397,8 +536,7 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         hookFailed_ = !observer_.start(window_, eventsMessage);
         SetTimer(window_, scanTimer, 4000, nullptr);
         group_.scan();
-        if (group_.hasForeground()) ShowWindow(window_, SW_SHOWNOACTIVATE);
-        else if (!group_.hasAvailable()) ShowWindow(window_, SW_SHOW);
+        if (w) present();
         step();
         return 0;
     case eventsMessage:
@@ -409,7 +547,24 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         step();
         preview_.refresh();
         return 0;
+    case linkErrorMessage:
+        group_.notice(L"无法打开此链接。请检查网址、文件路径或 Windows 默认应用。");
+        step();
+        return 0;
+    case themeMessage:
+        if (w == themeToken_ && themeEditor_ && themeEditor_ == group_.activeEditor() && l >= 0 && l <= 0xffffff) {
+            const auto next = editorAppearance(static_cast<std::uint32_t>(l));
+            if (next != appearance_) {
+                applyAppearance(next);
+                step();
+            }
+        }
+        return 0;
     case WM_TIMER:
+        if (w == themeTimer) {
+            updateAppearance(themeEditor_.has_value());
+            return 0;
+        }
         if (w == scanTimer) {
             group_.scan();
             group_.environmentChanged();
@@ -429,7 +584,10 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         placeControls();
         PostMessageW(window_, displayMessage, 0, 0);
         return 0;
-    case WM_DISPLAYCHANGE: case WM_SETTINGCHANGE: case displayMessage:
+    case WM_SETTINGCHANGE:
+        systemAppearance_ = systemAppearance();
+        [[fallthrough]];
+    case WM_DISPLAYCHANGE: case displayMessage:
         group_.environmentChanged();
         wake();
         return 0;
@@ -458,6 +616,11 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         return 0;
     case WM_NOTIFY: {
         const auto* note = reinterpret_cast<const NMHDR*>(l);
+        if (note->code == NM_CUSTOMDRAW) {
+            if (note->hwndFrom == list_) return drawTabs(*reinterpret_cast<const NMLVCUSTOMDRAW*>(l));
+            if (note->hwndFrom == max_ || note->hwndFrom == min_ || note->hwndFrom == options_ ||
+                note->hwndFrom == markdown_ || note->hwndFrom == close_) return drawButton(*reinterpret_cast<const NMCUSTOMDRAW*>(l));
+        }
         if (note->hwndFrom != list_) break;
         if (note->code == NM_CLICK || note->code == NM_RETURN) {
             const int index = note->code == NM_CLICK ? reinterpret_cast<const NMITEMACTIVATE*>(l)->iItem
@@ -470,6 +633,20 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
                                               rows_[tip->iItem].title.c_str(), _TRUNCATE);
         }
         return 0;
+    }
+    case WM_ERASEBKGND: case WM_CTLCOLORSTATIC: {
+        const auto dc = reinterpret_cast<HDC>(w);
+        const auto colors = palette(appearance_);
+        const auto brush = colorBrush(dc, colors.surface);
+        if (message == WM_CTLCOLORSTATIC) {
+            SetTextColor(dc, colors.text.value());
+            SetBkColor(dc, colors.surface.value());
+            return reinterpret_cast<LRESULT>(brush);
+        }
+        RECT rect{};
+        GetClientRect(window_, &rect);
+        FillRect(dc, &rect, brush);
+        return 1;
     }
     case WM_CONTEXTMENU: {
         POINT point{GET_X_LPARAM(l), GET_Y_LPARAM(l)};
@@ -492,8 +669,11 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         return 0;
     }
     case trayMessage:
-        if (LOWORD(l) == WM_CONTEXTMENU) menu({GET_X_LPARAM(w), GET_Y_LPARAM(w)}, false);
-        else if (LOWORD(l) == NIN_SELECT || LOWORD(l) == NIN_KEYSELECT) command(Present);
+        if (trayVersion4_ && LOWORD(l) == WM_CONTEXTMENU) menu({GET_X_LPARAM(w), GET_Y_LPARAM(w)}, false);
+        else if (!trayVersion4_ && l == WM_RBUTTONUP) {
+            POINT point{};
+            if (GetCursorPos(&point)) menu(point, false);
+        } else if (LOWORD(l) == NIN_SELECT || LOWORD(l) == NIN_KEYSELECT || (!trayVersion4_ && l == WM_LBUTTONUP)) command(Present);
         return 0;
     case presentMessage: command(Present); return 0;
     case WM_CLOSE: command(Quit); return 0;
@@ -508,6 +688,7 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
         observer_.stop();
         KillTimer(window_, tickTimer);
         KillTimer(window_, scanTimer);
+        KillTimer(window_, themeTimer);
         Shell_NotifyIconW(NIM_DELETE, &tray_);
         if (font_) DeleteObject(font_);
         PostQuitMessage(0);
@@ -521,37 +702,48 @@ LRESULT SidebarWindow::message(UINT message, WPARAM w, LPARAM l) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     using namespace sidebar;
-    const auto closeMutex = [](void* handle) { if (handle) CloseHandle(handle); };
-    const std::unique_ptr<void, decltype(closeMutex)> mutex(CreateMutexW(nullptr, FALSE, instanceName), closeMutex);
-    if (!mutex) return 1;
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
-        if (const auto existing = FindWindowW(windowClass, nullptr)) PostMessageW(existing, presentMessage, 0, 0);
-        return 0;
-    }
-
     int argc{};
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (!argv) return 1;
-    bool portable = false, diagnostics = false, invalid = false;
+    bool portable = false, diagnostics = false, show = false, invalid = false;
     std::wstring editor;
     for (int i = 1; i < argc; ++i) {
         const std::wstring_view option(argv[i]);
         if (option == L"--portable") portable = true;
+        else if (option == L"--show") show = true;
         else if (option == L"--diagnostics") diagnostics = true;
         else if (option == L"--editor" && i + 1 < argc) {
             editor = editorPath(argv[++i]);
-            invalid = editor.empty();
+            invalid |= editor.empty();
         } else invalid = true;
     }
     LocalFree(argv);
     if (invalid) {
-        MessageBoxW(nullptr, L"用法：Notepad4Sidebar.exe [--portable] [--diagnostics] [--editor 原版 Notepad4 路径]",
+        MessageBoxW(nullptr, L"用法：Notepad4Sidebar.exe [--show] [--portable] [--diagnostics] [--editor 原版 Notepad4 路径]",
                     appName, MB_OK | MB_ICONINFORMATION);
         return 2;
     }
 
+    const auto closeMutex = [](void* handle) { if (handle) CloseHandle(handle); };
+    const std::unique_ptr<void, decltype(closeMutex)> mutex(CreateMutexW(nullptr, FALSE, instanceName), closeMutex);
+    if (!mutex) return 1;
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (show) {
+            if (const auto existing = FindWindowW(windowClass, nullptr)) {
+                DWORD pid{};
+                if (GetWindowThreadProcessId(existing, &pid) && pid) AllowSetForegroundWindow(pid);
+                PostMessageW(existing, presentMessage, 0, 0);
+            }
+        }
+        return 0;
+    }
+
     INITCOMMONCONTROLSEX controls{sizeof(controls), ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES};
     if (!InitCommonControlsEx(&controls)) return 1;
+    struct OleApartment {
+        HRESULT result = OleInitialize(nullptr);
+        ~OleApartment() { if (SUCCEEDED(result)) OleUninitialize(); }
+    } ole;
     auto directory = configDirectory(portable);
     auto settings = loadSettings(directory);
     if (!editor.empty() && !samePath(editor, settings.editor)) {
@@ -560,9 +752,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         settings.monitor.clear();
         saveSettings(directory, settings);
     } else if (auto path = editorPath(settings.editor); !path.empty()) settings.editor = std::move(path);
-    SidebarWindow app(std::move(directory), std::move(settings), diagnostics);
+    SidebarWindow app(std::move(directory), std::move(settings), diagnostics, portable);
     const HWND window = app.create(instance);
     if (!window) return 1;
+    PostMessageW(window, setupMessage, show, 0);
     MSG message{};
     BOOL result{};
     while ((result = GetMessageW(&message, nullptr, 0, 0)) > 0) {

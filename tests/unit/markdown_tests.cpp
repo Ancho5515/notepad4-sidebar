@@ -21,20 +21,27 @@ int main() {
           markdownDocument(L"fake.txt [C:\\docs.md] - Notepad4").empty() &&
           markdownDocument(L"未命名 - Notepad4").empty(), "only the document's actual extension enables a preview");
 
-    const auto rtf = renderMarkdown(L"# 一级 😀\r\n\r\n**bold** and *italic* &amp; &#x6211;\n\n"
+    const auto example = L"# 一级 😀\r\n\r\n**bold** and *italic* &amp; &#x6211;\n\n"
                                     L"5. [x] done\n6. next\n\n> quote\n\n| a | b |\n| - | - |\n| values | 2 |\n\n"
                                     L"```txt\n\\field {literal}\n```\n\n"
-                                    L"[link](https://example.invalid) ![diagram](file:///never-load.png)\n\n"
-                                    L"<script>do not execute</script>", 400);
+                         L"[link](https://example.invalid/?x=1&amp;y=2) ![diagram](file:///never-load.png)\n\n"
+                         L"<script>do not execute</script>";
+    const auto rendered = renderMarkdown(example, 400, Appearance::Light);
+    const auto& rtf = rendered.rtf;
     const auto has = [&](std::string_view needle) { return rtf.find(needle) != std::string::npos; };
     check(rtf.starts_with("{\\rtf1") && has("\\fs44") && has("\\u19968?") &&
           has("\\u-10179?\\u-8704?"), "styled headings preserve CJK and surrogate pairs");
     check(has("{\\b bold}") && has("{\\i italic}") && has(" & \\u25105?"), "inline styles and decoded entities");
     check(has("5. \\u9745?") && has("6. next") && has("quote") && has("\\trowd") && has("\\cellx"),
           "render task lists, quotes and tables");
-    check(has("\\\\field \\{literal\\}") && !has("{\\field"),
+    check(has("\\\\field \\{literal\\}"),
           "RTF control syntax from the editor stays literal");
-    check(has("link") && has("diagram") && !has("example.invalid") &&
+    check(has("{\\field{\\*\\fldinst HYPERLINK") && has("link") && has("diagram") && !has("example.invalid") &&
           !has("never-load.png") && has("<script>do not execute</script>"),
-          "HTML stays literal and external destinations are omitted");
+          "HTML and image alt text stay literal; RTF only contains a generated link identifier");
+    check(rendered.links == std::vector<std::wstring>{L"https://example.invalid/?x=1&y=2"},
+          "the destination preserves Unicode and decodes Markdown entities outside RTF");
+    const auto dark = renderMarkdown(example, 400, Appearance::Dark);
+    check(dark.rtf.find("\\red235\\green239\\blue248;") != std::string::npos && dark.rtf != rtf && dark.links == rendered.links,
+          "changing appearance regenerates foreground colors without changing link targets");
 }
