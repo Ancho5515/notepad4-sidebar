@@ -1,4 +1,5 @@
 #include "markdown.h"
+#include "document_title.h"
 
 #include <md4c.h>
 extern "C" {
@@ -14,29 +15,11 @@ extern "C" {
 namespace sidebar {
 
 std::wstring_view markdownDocument(std::wstring_view caption) {
-    constexpr std::wstring_view app = L" - Notepad4";
-    if (!caption.ends_with(app)) return {};
-    caption.remove_suffix(app.size());
-    if (caption.starts_with(L"* ")) caption.remove_prefix(2);
-    for (const std::wstring_view mark : {L" (只读文件)", L" (只读模式)", L" (Read Only File)", L" (Read Only Mode)"}) {
-        if (caption.ends_with(mark)) {
-            caption.remove_suffix(mark.size());
-            break;
-        }
-    }
-    auto file = caption;
-    if (caption.ends_with(L"]")) {
-        for (auto i = caption.find(L" ["); i != caption.npos; i = caption.find(L" [", i + 2)) {
-            const auto directory = caption.substr(i + 2);
-            if (directory.starts_with(L"\\\\") || (directory.size() >= 4 && directory.substr(1, 2) == L":\\")) {
-                file = caption.substr(0, i);
-                break;
-            }
-        }
-    }
+    const auto document = splitDocumentTitle(caption).document;
+    const auto file = splitDocumentPath(document).filename;
     if (file.size() >= 3 && file[file.size() - 3] == L'.' &&
         (file[file.size() - 2] == L'm' || file[file.size() - 2] == L'M') &&
-        (file.back() == L'd' || file.back() == L'D')) return caption;
+        (file.back() == L'd' || file.back() == L'D')) return document;
     return {};
 }
 

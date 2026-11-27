@@ -22,14 +22,18 @@ target_compile_definitions(markdown_render PRIVATE MD4C_USE_UTF16)
 target_link_libraries(markdown_render PRIVATE md4c)
 
 add_executable(Notepad4Sidebar WIN32 src/sidebar.cpp src/group.cpp src/settings.cpp src/startup.cpp
-               src/win32_backend.cpp src/preview.cpp src/link_target.cpp src/sidebar.manifest)
-target_link_libraries(Notepad4Sidebar PRIVATE markdown_render advapi32 comctl32 comdlg32 dwmapi ole32 oleaut32 shell32 shcore)
+               src/win32_backend.cpp src/preview.cpp src/link_target.cpp src/tab_list.cpp src/tab_labels.cpp src/sidebar.manifest)
+target_link_libraries(Notepad4Sidebar PRIVATE markdown_render advapi32 comctl32 comdlg32 d2d1 dwrite dwmapi ole32 oleaut32 shell32 shcore)
 
 include(CTest)
 if(BUILD_TESTING)
   add_executable(model_tests tests/unit/model_tests.cpp)
   target_include_directories(model_tests PRIVATE src)
   add_test(NAME model COMMAND model_tests)
+
+  add_executable(tab_labels_tests tests/unit/tab_labels_tests.cpp src/tab_labels.cpp)
+  target_include_directories(tab_labels_tests PRIVATE src)
+  add_test(NAME tab_labels COMMAND tab_labels_tests)
 
   add_executable(markdown_tests tests/unit/markdown_tests.cpp)
   target_link_libraries(markdown_tests PRIVATE markdown_render)

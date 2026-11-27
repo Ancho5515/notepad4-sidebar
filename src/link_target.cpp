@@ -1,4 +1,5 @@
 #include "link_target.h"
+#include "document_title.h"
 
 #include <windows.h>
 #include <shlobj.h>
@@ -37,11 +38,6 @@ bool shellOpen(const wchar_t* target, const wchar_t* verb) {
     return ShellExecuteExW(&invocation) != FALSE;
 }
 
-bool drivePath(std::wstring_view path) {
-    return path.size() >= 3 && ((path[0] >= L'A' && path[0] <= L'Z') || (path[0] >= L'a' && path[0] <= L'z')) &&
-           path[1] == L':' && (path[2] == L'/' || path[2] == L'\\');
-}
-
 int hex(wchar_t c) {
     if (c >= L'0' && c <= L'9') return c - L'0';
     if (c >= L'a' && c <= L'f') return c - L'a' + 10;
@@ -73,20 +69,6 @@ std::optional<std::wstring> decodePath(std::wstring_view text) {
         MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, bytes.data(), count, path.data() + offset, length);
     }
     return path;
-}
-
-std::wstring_view documentDirectory(std::wstring_view title) {
-    if (title.ends_with(L']')) {
-        for (auto i = title.find(L" ["); i != title.npos; i = title.find(L" [", i + 2)) {
-            const auto directory = title.substr(i + 2, title.size() - i - 3);
-            if (drivePath(directory)) return directory;
-        }
-    }
-    if (drivePath(title)) {
-        const auto slash = title.find_last_of(L"/\\");
-        return title.substr(0, slash + 1);
-    }
-    return {};
 }
 
 bool validComponent(std::wstring_view component) {
@@ -130,8 +112,8 @@ std::optional<LinkTarget> resolveLink(std::wstring_view href, std::wstring_view 
     fs::path path(*decoded);
     if (!drivePath(*decoded)) {
         if (fileUrl) return std::nullopt;
-        const auto directory = documentDirectory(document);
-        if (directory.empty() || !validPath(directory)) return std::nullopt;
+        const auto directory = splitDocumentPath(document).directory;
+        if (!drivePath(directory) || !validPath(directory)) return std::nullopt;
         path = fs::path(directory) / path;
     }
     return LinkTarget{LinkKind::Local, path.lexically_normal().make_preferred().native()};

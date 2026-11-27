@@ -141,4 +141,27 @@ Release CTest 通过 5 项。真实纯文本另存为分别覆盖同目录改名
 
 两次完整回归均通过最大化与还原、快速切换、未保存内容同步和超限提示。一次中止的重复测试中，复查确认原编辑器未收到完整的测试键入。记录位于 `build/validation/baseline-20261127-085525-33816/results.txt`、`build/validation/20261127-085331-12964/results.txt` 和 `build/validation/20261127-085818-42984/results.txt`。
 
-同一 Release 还通过了原有窗口操作和另存为回归。分别见 `build/validation/20261126-160633-15724/results.txt` 与 `build/validation/20261126-160714-33344/results.txt`。另存为改变文件名和目录时，原生标题变化到标签更新分别用时 47 ms 和 16 ms。
+此前的 Markdown Release 也通过了原有窗口操作和另存为回归。分别见 `build/validation/20261126-160633-15724/results.txt` 与 `build/validation/20261126-160714-33344/results.txt`。另存为改变文件名和目录时，原生标题变化到标签更新分别用时 47 ms 和 16 ms。
+
+## 标签换行与同名目录高亮
+
+2026-11-27 在 Windows 11 x64、144 DPI 主屏上使用原版 Notepad4 v26.10r6392 的隔离副本。两个同名测试文件分属 `North_甲方_workspace` 和 `South_乙方_workspace` 目录。Release 构建成功，CTest 通过 6 项。
+
+```powershell
+pwsh -NoProfile -File scripts/build.ps1 -Configuration Release
+pwsh -NoProfile -File scripts/test.ps1 -Configuration Release -Interactive
+pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -TabLabels
+pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -SaveAs
+pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -TrayThemeLinks
+pwsh -NoProfile -File scripts/validate.ps1 -EditorPath '<原版 Notepad4.exe>' -Markdown
+```
+
+| 编号 | 结果 | 真机验证 |
+| --- | --- | --- |
+| TC-34 | 通过 | 栏宽从 200 DIP 调到 140 DIP 后两段文字完整换行。两个测试文件分别高亮自己的差异目录，共同路径保持普通字色。实测一像素分隔和深浅色文字，选中行的目录高亮对比度超过 4.5∶1。 |
+| TC-35 | 通过 | 标签高于视口时，逐步滚到完整目录末尾。点击末尾激活对应原版窗口，右键打开标签菜单。关闭一个同名窗口后，剩余标签去掉差异高亮。 |
+| TC-02/12 | 通过 | 原生另存为的同目录改名和保留文件名换目录均更新原标签，标签数保持不变。可从新标签进入原编辑窗口。 |
+| TC-30 至 TC-33 | 通过 | 托盘、明暗切换、打开链接以及 Markdown 另存为后使用新目录的回归通过。 |
+| TC-26 至 TC-29 | 复测通过 | 小文档刷新 P95 为 219 ms，160 KiB 文档 P95 为 375 ms。首次回归有一次原生正文已更新、预览在 1300 ms 内未刷新。 |
+
+目录高亮、完整标签和滚动到末尾的截图见 `build/validation/20261127-093052-26764/` 下的 `tab-labels-light.bmp`、`tab-labels-dark.bmp` 和 `tab-labels-scroll-tail.bmp`。另存为和预览回归记录见 `build/validation/20261127-093103-29492/`、`build/validation/20261127-093132-38776/`、`build/validation/20261127-093143-40736/` 和 `build/validation/20261127-093307-29292/` 的 `results.txt`。其他 DPI 下的新标签绘制未进行本次真实验收。
