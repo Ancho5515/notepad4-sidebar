@@ -1,5 +1,6 @@
 #include "markdown.h"
 #include "document_title.h"
+#include "mermaid_picture.h"
 
 #include <md4c.h>
 #include <icu.h>
@@ -96,12 +97,18 @@ struct Rtf {
     struct List { bool ordered; unsigned next; };
     std::vector<List> lists;
     unsigned quotes = 0, columns = 0, paragraphs = 0;
+    int widthDip;
+    Appearance appearance;
     int tableWidth;
     bool paragraph = false, opensWithBullet = false;
     bool inHeading = false;
+    bool inMermaid = false;
+    unsigned attemptedDiagrams = 0;
+    std::size_t diagramBudget = 768 * 1024;
+    std::wstring diagramSource;
 
-    Rtf(int widthDip, Appearance appearance) : tableWidth(std::clamp(widthDip - 36, 160, 4000) * 15) {
-        const auto colors = palette(appearance);
+    Rtf(int width, Appearance theme) : widthDip(width), appearance(theme), tableWidth(std::clamp(width - 36, 160, 4000) * 15) {
+        const auto colors = palette(theme);
         for (auto color : {colors.text, colors.link, colors.secondary, colors.code}) {
             out += "\\red" + std::to_string(color.red) + "\\green" + std::to_string(color.green) +
                    "\\blue" + std::to_string(color.blue) + ';';
@@ -179,10 +186,40 @@ struct Rtf {
     void startRow() {
         out += "{\\trowd\\trgaph60\\trleft0";
         for (unsigned c = 1; c <= columns; ++c) {
-            out += "\\clbrdrb\\brdrs\\brdrw8\\brdrcf3\\cellx";
+            out += "\\clbrdrt\\brdrs\\brdrw8\\brdrcf3\\clbrdrl\\brdrs\\brdrw8\\brdrcf3"
+                   "\\clbrdrb\\brdrs\\brdrw8\\brdrcf3\\clbrdrr\\brdrs\\brdrw8\\brdrcf3\\cellx";
             out += std::to_string(tableWidth * static_cast<int>(c) / static_cast<int>(columns));
         }
         out += '\n';
+    }
+
+    void startCode(const MD_BLOCK_CODE_DETAIL& code) {
+        startParagraph();
+        constexpr std::wstring_view name = L"mermaid";
+        inMermaid = attemptedDiagrams < 12 && diagramBudget && code.fence_char && code.lang.size == name.size() &&
+            std::equal(name.begin(), name.end(), code.lang.text, [](wchar_t expected, wchar_t given) {
+                return given == expected || given == expected - (L'a' - L'A');
+            });
+        if (inMermaid) ++attemptedDiagrams;
+        else out += "\\f1\\fs20\\highlight4 ";
+    }
+
+    void finishCode() {
+        if (inMermaid) {
+            const int indent = 24 * static_cast<int>(std::min<std::size_t>(lists.size() + quotes, 8));
+            auto picture = mermaidPicture(diagramSource, widthDip - 44 - indent, appearance);
+            if (!picture.empty() && picture.size() <= diagramBudget) {
+                diagramBudget -= picture.size();
+                out += picture;
+            } else {
+                out += "\\f1\\fs20\\highlight4 ";
+                literal(diagramSource);
+            }
+            diagramSource.clear();
+            inMermaid = false;
+        }
+        out += "\\highlight0 ";
+        finishParagraph();
     }
 
     void enter(MD_BLOCKTYPE type, const void* detail) {
@@ -215,7 +252,7 @@ struct Rtf {
             out += "\\sb140\\keepn\\b\\fs" + std::to_string(headingSizes[level - 1]) + ' ';
             break;
         }
-        case MD_BLOCK_CODE: startParagraph(); out += "\\f1\\fs20\\highlight4 "; break;
+        case MD_BLOCK_CODE: startCode(*static_cast<const MD_BLOCK_CODE_DETAIL*>(detail)); break;
         case MD_BLOCK_HR: startParagraph(); out += "\\brdrb\\brdrs\\brdrw12\\brdrcf3 "; finishParagraph(); break;
         case MD_BLOCK_TABLE: finishParagraph(); columns = static_cast<const MD_BLOCK_TABLE_DETAIL*>(detail)->col_count; break;
         case MD_BLOCK_TR: ++paragraphs; startRow(); break;
@@ -237,7 +274,7 @@ struct Rtf {
         case MD_BLOCK_UL: case MD_BLOCK_OL: finishParagraph(); lists.pop_back(); break;
         case MD_BLOCK_H: finishHeading(); finishParagraph(); break;
         case MD_BLOCK_P: case MD_BLOCK_LI: finishParagraph(); break;
-        case MD_BLOCK_CODE: out += "\\highlight0 "; finishParagraph(); break;
+        case MD_BLOCK_CODE: finishCode(); break;
         case MD_BLOCK_TH: case MD_BLOCK_TD: out += "\\cell "; break;
         case MD_BLOCK_TR: out += "\\row}\n"; break;
         case MD_BLOCK_TABLE: columns = 0; out += "\\pard\\par\n"; break;
@@ -274,6 +311,11 @@ struct Rtf {
     }
 
     void text(MD_TEXTTYPE type, std::wstring_view text) {
+        if (inMermaid) {
+            if (type == MD_TEXT_NULLCHAR) diagramSource += L'\ufffd';
+            else diagramSource += text;
+            return;
+        }
         switch (type) {
         case MD_TEXT_SOFTBR: write(L" "); break;
         case MD_TEXT_BR:

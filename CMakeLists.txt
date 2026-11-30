@@ -16,10 +16,11 @@ add_library(md4c STATIC third_party/md4c/md4c.c third_party/md4c/entity.c)
 target_compile_options(md4c PRIVATE /W3)
 target_include_directories(md4c INTERFACE third_party/md4c)
 target_compile_definitions(md4c PRIVATE MD4C_USE_UTF16)
-add_library(markdown_render STATIC src/markdown.cpp)
+add_library(markdown_render STATIC src/markdown.cpp src/mermaid_picture.cpp third_party/tinta/mermaid.cpp)
 target_include_directories(markdown_render PUBLIC src)
+target_include_directories(markdown_render PRIVATE third_party/tinta)
 target_compile_definitions(markdown_render PRIVATE MD4C_USE_UTF16)
-target_link_libraries(markdown_render PRIVATE md4c icu)
+target_link_libraries(markdown_render PRIVATE md4c icu gdiplus)
 
 add_executable(Notepad4Sidebar WIN32 src/sidebar.cpp src/group.cpp src/settings.cpp src/startup.cpp
                src/win32_backend.cpp src/preview.cpp src/link_target.cpp src/tab_list.cpp src/tab_labels.cpp
@@ -37,6 +38,7 @@ if(BUILD_TESTING)
   add_test(NAME tab_labels COMMAND tab_labels_tests)
 
   add_executable(markdown_tests tests/unit/markdown_tests.cpp)
+  target_include_directories(markdown_tests PRIVATE third_party/tinta)
   target_link_libraries(markdown_tests PRIVATE markdown_render)
   add_test(NAME markdown_render COMMAND markdown_tests)
 

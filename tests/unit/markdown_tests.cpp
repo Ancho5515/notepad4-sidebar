@@ -1,5 +1,7 @@
 #include "markdown.h"
 
+#include <mermaid.h>
+
 #include <cstdlib>
 #include <iostream>
 
@@ -44,6 +46,11 @@ int main() {
     const auto dark = renderMarkdown(example, 400, Appearance::Dark);
     check(dark.rtf.find("\\red235\\green239\\blue248;") != std::string::npos && dark.rtf != rtf && dark.links == rendered.links,
           "changing appearance regenerates foreground colors without changing link targets");
+    for (const auto side : {"\\clbrdrt", "\\clbrdrl", "\\clbrdrb", "\\clbrdrr"}) {
+        const auto border = std::string(side) + "\\brdrs\\brdrw8\\brdrcf3";
+        check(has(border) && dark.rtf.find(border) != std::string::npos,
+              "the table sets the themed color on every cell edge in both appearances");
+    }
 
     const auto sections = renderMarkdown(L"[目录](#1-概述) [编码链接](#%E9%87%8D%E5%A4%8D-2)\n\n"
         L"## 1\\. *概述*\n\n### 16.1 开启 / 关闭\n\n"
@@ -54,4 +61,34 @@ int main() {
             L"重复", L"重复-1", L"重复-2", L"参数_a示例"}, "anchor IDs follow parsed headings, Unicode, punctuation and duplicates");
     check(sections.links == std::vector<std::wstring>{L"#1-概述", L"#%E9%87%8D%E5%A4%8D-2"},
           "inline anchors keep their original fragment for click dispatch");
+
+    const auto flowchart = renderMarkdown(L"```mermaid\n"
+        L"flowchart TB\n"
+        L"    subgraph cloud[\"开发端\"]\n"
+        L"        a[\"网关\"] -->|\"调用\"| b[\"服务\"]\n"
+        L"        b -.->|\"返回\"| a\n"
+        L"    end\n"
+        L"    a <-->|\"双向\"| c{\"现场端\"}\n"
+        L"    style cloud fill:#edf4fb,stroke:#6583a1,color:#172e48\n"
+        L"```\n\n[目录](#下一节)\n\n## 下一节\n", 640, Appearance::Dark);
+    check(flowchart.rtf.find("\\emfblip") != std::string::npos &&
+          flowchart.rtf.find("flowchart TB") == std::string::npos,
+          "a Mermaid flowchart with grouped CJK labels and bidirectional edges is embedded as a picture");
+    check(flowchart.links == std::vector<std::wstring>{L"#下一节"} &&
+          flowchart.headings == std::vector<std::wstring>{L"下一节"},
+          "an inline diagram leaves the following Markdown link and heading intact");
+    const auto incomplete = renderMarkdown(L"~~~mermaid\nflowchart TB\nA -->\n~~~\n", 640, Appearance::Light);
+    check(incomplete.rtf.find("\\emfblip") == std::string::npos && incomplete.rtf.find("A -->") != std::string::npos,
+          "an incomplete diagram is shown as source code");
+
+    const auto loop = mermaid::parse("graph TB\nA --> Wide --> B\nB -.->|Feedback label| A");
+    check(loop.success, "parse a return edge across a wider middle node");
+    auto options = mermaid::drawingOptions(1);
+    options.edgeLabels = {{}, {}, {120, 20}};
+    const auto loopLayout = mermaid::layout(loop.diagram, {{64, 36}, {220, 36}, {64, 36}}, options);
+    const auto drawn = mermaid::place(loop.diagram, loopLayout, options, 0, 0);
+    const auto& feedback = drawn.edges.back();
+    check(feedback.hasLabel &&
+          (feedback.label.right < drawn.nodes[1].left || feedback.label.left > drawn.nodes[1].right),
+          "the return-edge label clears the wider middle node");
 }
