@@ -6,3 +6,4 @@ https://github.com/zufuliu/notepad4
 Sidebar 调用 Windows 系统库，Release 将 Visual C++ 运行库静态链接到程序中。
 原版 Notepad4 的许可及第三方声明请查看原发行包。本包未附加新的源码许可。
 Markdown 预览静态链接 md4c，使用随附 LICENSE.md 中的 MIT 许可。
+Mermaid 流程图使用 Tinta 的解析与布局模块，使用随附 LICENSE.txt 中的 MIT 许可。

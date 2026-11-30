@@ -6,11 +6,15 @@
 #include <commdlg.h>
 #include <commctrl.h>
 #include <dwmapi.h>
+#include <ole2.h>
 #include <oleacc.h>
 #include <psapi.h>
 #include <richedit.h>
+#include <richole.h>
 #include <shellapi.h>
+#include <tom.h>
 #include <windowsx.h>
+#include <wrl/client.h>
 
 #include <filesystem>
 #include <fstream>
@@ -693,12 +697,27 @@ void verifyTabLabels(HWND panel, HWND list, const WindowId& a, const WindowId& b
     passed("TC-35 pixel scrolling, full-row activation and context menu, highlight removed after peer closes");
 }
 
-int runMarkdownAnchors(const fs::path& source, const fs::path& runDir, const fs::path& sample = {},
-                       std::wstring_view sampleLink = {}, std::wstring_view sampleHeading = {}) {
+enum class PreviewFixture { Anchors, Mermaid, Table };
+
+int runMarkdownPreview(const fs::path& source, const fs::path& runDir, PreviewFixture fixture = PreviewFixture::Anchors,
+                       const fs::path& sample = {}, std::wstring_view sampleLink = {}, std::wstring_view sampleHeading = {}) {
     Fixtures fixtures;
     const auto editor = stage(source, runDir / L"editor", L"Notepad4.exe");
+    const bool mermaid = fixture == PreviewFixture::Mermaid;
+    const bool table = fixture == PreviewFixture::Table;
+    constexpr std::string_view chart = "# Mermaid 预览\r\n\r\n```mermaid\r\nflowchart TB\r\n"
+        "subgraph cloud[\"中文分组\"]\r\nA[\"网关\"] -->|\"发送\"| B[\"服务\"]\r\n"
+        "B -.->|\"返回\"| A\r\nend\r\nA <-->|\"双向\"| C{\"现场端\"}\r\n"
+        "style cloud fill:#edf4fb,stroke:#6583a1,color:#172e48\r\n```\r\n\r\n"
+        "~~~mermaid\r\nflowchart TB\r\nX -->\r\n~~~";
     fs::path file;
-    if (sample.empty()) {
+    if (!sample.empty()) file = stage(sample, runDir / L"docs", sample.filename().c_str());
+    else if (mermaid) file = document(runDir / L"docs", L"mermaid-fixture.md", chart);
+    else if (table) file = document(runDir / L"docs", L"table-fixture.md",
+        "# Markdown 表格\r\n\r\n| 组件 | 职责 | 状态 |\r\n| --- | :---: | ---: |\r\n"
+        "| 网关 | 建立会话并转发命令 | 已连接 |\r\n| 服务 | 核验目标，执行命令，再把设备回执返回到对应的会话 | 在线 |\r\n"
+        "| 发送卡 | 执行读写 | 就绪 |\r\n\r\n表格后的正文。");
+    else {
         std::string text = "# Anchor fixture\r\n\r\n"
                            "- [Numbered heading](#81-设置亮度)\r\n"
                            "- [Encoded duplicate](#%E9%87%8D%E5%A4%8D-1)\r\n"
@@ -713,7 +732,7 @@ int runMarkdownAnchors(const fs::path& source, const fs::path& runDir, const fs:
         text += "## 重复\r\n\r\nSecond duplicate body.\r\n\r\n[Back to top](#)\r\n\r\n";
         for (int i = 0; i < 36; ++i) text += spacer;
         file = document(runDir / L"docs", L"anchor-fixture.md", text);
-    } else file = stage(sample, runDir / L"docs", sample.filename().c_str());
+    }
 
     const Win32Backend backend;
     const auto app = awaitEditor(backend, editor, fixtures.start(editor, L"/n " + quote(file), true).id);
@@ -731,7 +750,7 @@ int runMarkdownAnchors(const fs::path& source, const fs::path& runDir, const fs:
     }
     if (!editorFocused(app.id)) {
         std::cout << "Bring this run's Notepad4 fixture to the foreground." << std::endl;
-        require(until([&] { return editorFocused(app.id); }, 20000), "focus the test editor");
+        require(until([&] { return editorFocused(app.id); }, mermaid ? 45000 : 20000), "focus the test editor");
     }
 
     const auto sink = std::unique_ptr<std::remove_pointer_t<HWND>, decltype(&DestroyWindow)>(
@@ -768,6 +787,87 @@ int runMarkdownAnchors(const fs::path& source, const fs::path& runDir, const fs:
         FINDTEXTEXW query{{0, -1}, label.data(), {}};
         return SendMessageW(content, EM_FINDTEXTEXW, FR_DOWN | FR_MATCHCASE, reinterpret_cast<LPARAM>(&query));
     };
+    if (table) {
+        const auto area = bounds(content);
+        const int sampleLeft = area.left + area.width() / 8, sampleRight = area.right - area.width() / 8;
+        const int minCoverage = (sampleRight - sampleLeft) * 3 / 4;
+        for (const auto theme : {Appearance::Dark, Appearance::Light}) {
+            preview.setAppearance(theme);
+            preview.show(pane);
+            ScreenPixels screen;
+            const auto colors = palette(theme);
+            require(until([&] {
+                pump();
+                if (!editorFocused(app.id) || find(L"发送卡") < 0) return false;
+                screen = capture(area);
+                unsigned borders = 0;
+                for (int y = area.top; y < area.bottom; ++y) {
+                    if (screen.count({sampleLeft, y, sampleRight, y + 1}, colors.secondary.value()) >= minCoverage) ++borders;
+                }
+                return borders >= 5 && screen.count(area, colors.canvas.value()) > 100;
+            }, 4500), "the table frame and every horizontal divider use the current theme");
+            const auto image = theme == Appearance::Dark ? L"table-dark.bmp" : L"table-light.bmp";
+            require(screen.save(runDir / image), "capture the themed Markdown table in the native preview");
+        }
+        passed("TC-31 table borders and row separators use the preview palette in both themes");
+        return 0;
+    }
+    if (mermaid) {
+        Microsoft::WRL::ComPtr<IRichEditOle> rich;
+        require(SendMessageW(content, EM_GETOLEINTERFACE, 0, reinterpret_cast<LPARAM>(rich.GetAddressOf())) && rich,
+                "read embedded images from the actual Rich Edit control");
+        const auto area = bounds(content);
+        const int diagrams = sample.empty() ? 1 : 4;
+        std::cout << "Mermaid preview DPI " << monitor.dpi << ", viewport " << area.width() << 'x' << area.height() << '\n';
+        const auto checkTheme = [&](Appearance theme, const wchar_t* image) {
+            preview.setAppearance(theme);
+            preview.show(pane);
+            ScreenPixels screen;
+            const bool painted = until([&] {
+                pump();
+                if (!editorFocused(app.id)) return false;
+                screen = capture(area);
+                return rich->GetObjectCount() == diagrams && screen.count(area, RGB(0xed, 0xf4, 0xfb)) > 100 &&
+                       screen.count(area, palette(theme).canvas.value()) > 100;
+            }, 5000);
+            if (!painted) std::cout << "images=" << rich->GetObjectCount() << " fill=" << screen.count(area, RGB(0xed, 0xf4, 0xfb))
+                                    << " canvas=" << screen.count(area, palette(theme).canvas.value())
+                                    << " fallback=" << find(L"flowchart TB") << '\n';
+            require(screen.save(runDir / image), "save the actual diagram pixels painted by the preview");
+            require(painted, "all flowcharts are embedded and the subgraph fill is painted with the intended theme");
+        };
+        checkTheme(Appearance::Light, L"mermaid-light.bmp");
+        checkTheme(Appearance::Dark, L"mermaid-dark.bmp");
+        passed("TC-38 flowcharts and their subgraph colors appear beside real Notepad4 in light and dark");
+        if (!sample.empty()) {
+            REOBJECT first{};
+            first.cbStruct = sizeof(first);
+            Microsoft::WRL::ComPtr<ITextDocument> document;
+            Microsoft::WRL::ComPtr<ITextRange> range;
+            require(SUCCEEDED(rich->GetObject(0, &first, REO_GETOBJ_NO_INTERFACES)) && SUCCEEDED(rich.As(&document)) &&
+                    SUCCEEDED(document->Range(first.cp, first.cp + 1, range.GetAddressOf())) &&
+                    SUCCEEDED(range->ScrollIntoView(tomStart)), "scroll to the first rendered flowchart");
+            RedrawWindow(content, nullptr, nullptr, RDW_UPDATENOW | RDW_INVALIDATE);
+            require(capture(area).save(runDir / L"mermaid-diagram.bmp"), "capture the flowchart in the visible preview");
+            return 0;
+        }
+        require(find(L"X -->") >= 0, "invalid diagram remains visible as source");
+        const bool repaired = key(app.id.hwnd, VK_END, VK_CONTROL) && key(app.id.hwnd, VK_UP) &&
+            key(app.id.hwnd, VK_END) && type(app.id, L" Y[完成]");
+        if (!repaired) std::cout << "SendInput error=" << GetLastError() << " editor_focused=" << editorFocused(app.id) << '\n';
+        require(repaired, "repair the broken diagram directly in the test editor");
+        require(until([&] { pump(); return rich->GetObjectCount() == 2 && find(L"X -->") < 0 && editorFocused(app.id); }, 4000),
+                "unsaved diagram repair updates the image without taking the edit focus");
+        std::ifstream saved(file, std::ios::binary);
+        const std::string disk{std::istreambuf_iterator<char>(saved), std::istreambuf_iterator<char>()};
+        require(disk == chart, "the on-disk fixture remains unchanged by the preview");
+        require(key(app.id.hwnd, 'Z', VK_CONTROL) && until([&] {
+            pump();
+            return rich->GetObjectCount() == 1 && find(L"X -->") >= 0;
+        }, 4000), "undoing the repair restores the code fallback");
+        passed("TC-38 invalid source, unsaved diagram refresh, live undo, disk and editor focus");
+        return 0;
+    }
     const auto firstLine = [&] {
         const auto line = SendMessageW(content, EM_GETFIRSTVISIBLELINE, 0, 0);
         return static_cast<LONG>(SendMessageW(content, EM_LINEINDEX, line, 0));
@@ -1492,10 +1592,14 @@ int run(const fs::path& exe, const fs::path& source, const fs::path& host, const
 
 int wmain(int argc, wchar_t** argv) {
     const bool anchors = argc > 1 && std::wstring_view(argv[1]) == L"--markdown-anchors";
-    if (anchors ? argc != 4 && argc != 7 : argc < 5) return 2;
+    const bool mermaid = argc > 1 && std::wstring_view(argv[1]) == L"--markdown-mermaid";
+    const bool table = argc > 1 && std::wstring_view(argv[1]) == L"--markdown-table";
+    const bool previewOnly = anchors || mermaid || table;
+    if (anchors ? argc != 4 && argc != 7 : mermaid ? argc != 4 && argc != 5 : !previewOnly && argc < 5) return 2;
+    if (table && argc != 4) return 2;
     bool performance = false, record = false, geometry = false, saveAs = false, markdown = false, trayThemeLinks = false;
     bool wrappedTabs = false;
-    for (int i = 5; !anchors && i < argc; ++i) {
+    for (int i = 5; !previewOnly && i < argc; ++i) {
         const std::wstring_view option(argv[i]);
         if (option == L"--performance") performance = true;
         else if (option == L"--record") record = true;
@@ -1507,14 +1611,17 @@ int wmain(int argc, wchar_t** argv) {
         else return 2;
     }
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    OleInitialize(nullptr);
     int result = 1;
     try {
-        if (anchors) {
+        if (previewOnly) {
             const auto source = fs::absolute(argv[2]).make_preferred();
             const auto runDir = fs::absolute(argv[3]).make_preferred();
-            result = argc == 4 ? runMarkdownAnchors(source, runDir) :
-                runMarkdownAnchors(source, runDir, fs::absolute(argv[4]), argv[5], argv[6]);
+            if (table) result = runMarkdownPreview(source, runDir, PreviewFixture::Table);
+            else if (mermaid) result = runMarkdownPreview(source, runDir, PreviewFixture::Mermaid,
+                                                          argc == 5 ? fs::absolute(argv[4]) : fs::path{});
+            else result = argc == 4 ? runMarkdownPreview(source, runDir) :
+                runMarkdownPreview(source, runDir, PreviewFixture::Anchors, fs::absolute(argv[4]), argv[5], argv[6]);
         } else {
             result = run(fs::absolute(argv[1]).make_preferred(), fs::absolute(argv[2]).make_preferred(),
                          fs::absolute(argv[3]).make_preferred(), fs::absolute(argv[4]).make_preferred(),
@@ -1523,6 +1630,6 @@ int wmain(int argc, wchar_t** argv) {
     } catch (const std::exception& error) {
         std::cout << "FAIL " << error.what() << std::endl;
     }
-    CoUninitialize();
+    OleUninitialize();
     return result;
 }

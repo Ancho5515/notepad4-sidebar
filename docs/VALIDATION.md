@@ -205,3 +205,30 @@ ctest --test-dir build/anchors-x64 -C Release --output-on-failure
 | TC-02/12 | 通过 | 原生另存为分别验证同目录改名和同名换目录。标签数量保持一致，原标签同步后仍可切回编辑窗口。 |
 
 使用 Release 目录的 `notepad_tests.exe` 运行 `--tray-theme-links` 和 `--save-as`。记录分别见 `build/validation/empty-sidebar-20261127-110409-21552/tray-results.txt` 和 `build/validation/empty-sidebar-20261127-110409-21552/save-as-results.txt`。
+
+## Mermaid 流程图预览
+
+2026-11-30 在 Windows 11 Pro 25H2 x64（26200.9974）、144 DPI 和原版 Notepad4 v26.10r6392 上验证。使用 VS 2022 17.14.36327.8、MSVC 19.44.35213、Windows SDK 10.0.26100.0 和 CMake 3.31.6-msvc6 构建 Release。CTest 通过 6 项，包括 Mermaid 图形生成、源码回退、回边标签避让和 Win32 宿主测试。
+
+```powershell
+cmake --preset windows-x64 -B build/mermaid-x64
+cmake --build build/mermaid-x64 --config Release -- /m:1 /nodeReuse:false
+ctest --test-dir build/mermaid-x64 -C Release --output-on-failure
+.\build\mermaid-x64\Release\notepad_tests.exe --markdown-mermaid '<原版 Notepad4.exe>' '.\build\validation\mermaid-fixture'
+```
+
+| 编号 | 结果 | 真机验证 |
+| --- | --- | --- |
+| TC-38 图形、主题与错误回退 | 通过 | 原文档副本的 4 张图在明暗模式下均嵌入 Rich Edit。逐像素检查子图颜色并查看首张图的中文节点、虚线、双向箭头及后续表格。专用测试文档中的错误图仍显示源码。原文 SHA-256 前后一致。 |
+| TC-38 未保存编辑与撤销 | 未通过 | 隔离脚本发出修复按键后，4 秒内未检测到第二张图。撤销步骤未执行。 |
+| TC-36 标题锚点 | 通过 | 实际左键跳转到编号和重复的中文标题并返回顶部。缺失锚点保留当前位置，编辑焦点留在 Notepad4。 |
+
+图形与主题验收记录及截图位于 `build/validation/mermaid-sample-final-20261130-164204/`，实时编辑记录位于 `build/validation/mermaid-live-20261130-164158/results.txt`，锚点记录位于 `build/validation/mermaid-anchors-20261130-164209/results.txt`。界面验收使用实际 Notepad4 与新版预览组件。完整应用的托盘流程和其他 DPI 未在本次重测。
+
+## 一键构建与登录启动
+
+2026-11-30 使用 Windows PowerShell 5.1 运行根目录 `build.cmd`。当前用户的 Windows 登录启动快捷方式已迁移到 `build/windows-x64/Release/Notepad4Sidebar.exe`，由该快捷方式启动新版后，运行中的重复构建仍能成功替换该路径的 EXE。旧 `standby-x64`、Debug、开发测试程序和编译中间文件已清除。隔离验证确认编译失败时可继续使用上一个 Release，并且重复并发运行会在清理前退出。
+
+## Markdown 表格边框
+
+2026-11-30 使用原版 Notepad4 v26.10r6392 和实际 Rich Edit 预览验证 TC-31。`notepad_tests.exe --markdown-table '<原版 Notepad4.exe>' '<验收目录>'` 在明暗两种主题下检测到表格上下外框和三条内部横线均为当前主题色。截图和日志位于 `build/validation/table-table-20261130-174139/`。CTest 6 项通过，TC-36 的标题锚点交互回归通过。

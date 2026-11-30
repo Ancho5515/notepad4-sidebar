@@ -1,3 +1,4 @@
 #include "resource.h"
 
 IDI_SIDEBAR ICON "sidebar.ico"
+IDR_TINTA_LICENSE RCDATA "../third_party/tinta/LICENSE.txt"

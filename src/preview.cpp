@@ -1,11 +1,14 @@
 #include "preview.h"
 #include "link_target.h"
 
+#include <cguid.h>
+#include <ole2.h>
 #include <richedit.h>
 #include <richole.h>
 #include <tom.h>
 #include <windowsx.h>
 #include <wrl/client.h>
+#include <wrl/implements.h>
 
 #include <algorithm>
 #include <chrono>
@@ -13,10 +16,36 @@
 #include <cstring>
 #include <memory>
 
+struct __declspec(uuid("00020d03-0000-0000-c000-000000000046")) IRichEditOleCallback;
+
 namespace sidebar {
 namespace {
 constexpr wchar_t previewClass[] = L"Notepad4Sidebar.MarkdownPreview";
 constexpr wchar_t caption[] = L"Markdown 预览";
+
+// Rich Edit needs in-memory OLE storage to display the generated EMF pictures.
+class PictureStorage final : public Microsoft::WRL::RuntimeClass<
+    Microsoft::WRL::RuntimeClassFlags<Microsoft::WRL::ClassicCom>, IRichEditOleCallback> {
+    HRESULT STDMETHODCALLTYPE GetNewStorage(IStorage** storage) override {
+        Microsoft::WRL::ComPtr<ILockBytes> bytes;
+        const auto result = CreateILockBytesOnHGlobal(nullptr, TRUE, bytes.GetAddressOf());
+        if (FAILED(result)) return result;
+        return StgCreateDocfileOnILockBytes(bytes.Get(), STGM_CREATE | STGM_READWRITE | STGM_SHARE_EXCLUSIVE, 0, storage);
+    }
+
+    HRESULT STDMETHODCALLTYPE QueryInsertObject(LPCLSID type, IStorage*, LONG) override {
+        return type && *type == CLSID_Picture_EnhMetafile ? S_OK : E_ACCESSDENIED;
+    }
+
+    HRESULT STDMETHODCALLTYPE GetInPlaceContext(LPOLEINPLACEFRAME*, LPOLEINPLACEUIWINDOW*, LPOLEINPLACEFRAMEINFO) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE ShowContainerUI(BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE DeleteObject(IOleObject*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE QueryAcceptData(IDataObject*, CLIPFORMAT*, DWORD, BOOL, HGLOBAL) override { return E_ACCESSDENIED; }
+    HRESULT STDMETHODCALLTYPE ContextSensitiveHelp(BOOL) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetClipboardData(CHARRANGE*, DWORD, IDataObject**) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetDragDropEffect(BOOL, DWORD, LPDWORD) override { return E_NOTIMPL; }
+    HRESULT STDMETHODCALLTYPE GetContextMenu(WORD, IOleObject*, CHARRANGE*, HMENU*) override { return E_NOTIMPL; }
+};
 
 struct LinkLaunch {
     LinkTarget target;
@@ -83,7 +112,9 @@ bool PreviewWindow::create(HWND recipient, UINT message, UINT linkErrorMessage) 
                              0, 0, 0, 0, window_, nullptr, instance, nullptr);
     content_ = CreateWindowExW(0, MSFTEDIT_CLASS, L"", WS_CHILD | WS_VISIBLE | WS_VSCROLL | ES_MULTILINE | ES_READONLY,
                                0, 0, 0, 0, window_, nullptr, instance, nullptr);
-    if (!label_ || !content_) {
+    const Microsoft::WRL::ComPtr<IRichEditOleCallback> pictures = Microsoft::WRL::Make<PictureStorage>();
+    if (!label_ || !content_ || !pictures ||
+        !SendMessageW(content_, EM_SETOLECALLBACK, 0, reinterpret_cast<LPARAM>(pictures.Get()))) {
         stop();
         return false;
     }
