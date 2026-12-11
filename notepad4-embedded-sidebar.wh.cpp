@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.4
+// @version         0.3.10
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -17,10 +17,11 @@
 
 ## 使用
 
-- 用 Notepad4 的「新建窗口」打开更多文档，再点击左栏标签切换。
+- 点击左栏最后一个标签下方的「＋」，或双击标签下方的空白处，新建空白文档。标签排满时，「＋」固定在左栏底部。点击标签切换文档。
 - 鼠标悬浮在标签上时，点击右侧「×」可关闭对应文档。关闭当前文档后，剩余窗口沿用当前的位置和大小。
+- 点击主窗口右上角的「×」可依次关闭当前标签组。遇到未保存的修改时，选择「取消」会停止本次批量关闭。
 - 拖动左栏右缘调整宽度，点击箭头收起或展开。左栏顶部的「完整路径」会让长路径自动换行。
-- 打开 `.md` 文件后，点击菜单栏最右侧的「Markdown 预览」。右栏会随未保存的正文更新，支持表格、代码块和 Mermaid 流程图。拖动正文与预览之间的分隔线可调整预览宽度。
+- 打开 `.md` 文件后，点击菜单栏最右侧的「Markdown 预览」。右栏会随未保存的正文更新，支持表格、代码块、Mermaid 流程图和基础时序图。拖动正文与预览之间的分隔线可调整预览宽度。
 - 在 Windhawk 停用 Mod 后，编辑区恢复原版布局，隐藏的文档窗口恢复显示。
 
 ## 兼容性
@@ -204,6 +205,7 @@ namespace sidebar {
 
 inline constexpr UINT tabActivateMessage = WM_APP + 9;
 inline constexpr UINT tabCloseMessage = WM_APP + 10;
+inline constexpr UINT tabNewMessage = WM_APP + 11;
 
 class TabList {
 public:
@@ -238,16 +240,17 @@ private:
     void activate(int index) const;
     ScrollAnchor scrollAnchor() const;
     void layout(ScrollAnchor anchor);
+    int newButtonHeight() const { return lineStep_ + 2 * padY_; }
     int viewHeight() const;
     void scrollTo(int position);
     void reveal(const Row& row);
     void updateCloseButton();
     void hideCloseButton();
-    void drawCloseButton(const DRAWITEMSTRUCT& item) const;
+    void drawActionButton(const DRAWITEMSTRUCT& item) const;
     void draw(const DRAWITEMSTRUCT& item);
     bool prepareTarget();
 
-    HWND window_{}, tooltip_{}, closeButton_{};
+    HWND window_{}, tooltip_{}, closeButton_{}, newButton_{};
     std::vector<Tab> tabs_;
     std::vector<Row> rows_;
     std::uint64_t active_{}, closeKey_{};
@@ -280,6 +283,7 @@ namespace {
 constexpr wchar_t kStateProperty[] = L"Windhawk.Notepad4EmbeddedSidebar.State";
 constexpr wchar_t kVisibilityProperty[] = L"Windhawk.Notepad4EmbeddedSidebar.Visibility";
 constexpr wchar_t kPaneSettingsProperty[] = L"Windhawk.Notepad4EmbeddedSidebar.PaneSettings";
+constexpr wchar_t kCloseGroupProperty[] = L"Windhawk.Notepad4EmbeddedSidebar.CloseGroup";
 constexpr UINT_PTR kChildSubclass = 1;
 constexpr UINT_PTR kGroupTimer = 0x7E1051;
 constexpr UINT_PTR kPreviewTimer = 0x7E1052;
@@ -291,6 +295,9 @@ constexpr int kTabsId = 2;
 constexpr int kGripId = 3;
 constexpr int kPathId = 4;
 constexpr int kStatusId = 0xFB00;
+constexpr int kFileNameId = 0xFB05; // Notepad4 的隐藏文件名控件。
+constexpr UINT kFileNewWindowCommand = 40011; // Notepad4 的 IDM_FILE_NEWWINDOW。
+constexpr UINT kFileExitCommand = 40021; // Notepad4 的 IDM_FILE_EXIT，走原版保存提示。
 constexpr int kStatusPartCount = 13;
 constexpr int kStatusSpacerPart = 6;
 constexpr int kRailWidth = 34;
@@ -312,9 +319,9 @@ constexpr UINT kDocumentModified = 2008; // SCN_MODIFIED
 
 enum ControlMessage : WPARAM {
     Attach, Detach, RefreshColors, RefreshLayout, RefreshGroup, SwitchIn, RevealNext, RefreshDocument, PreviewReady,
-    PrepareReveal, CloseTab
+    PrepareReveal, CloseTab, SwitchBeforeClose, CloseGroupNext
 };
-enum class Visibility : UINT_PTR { Starting, Current, Parked };
+enum class Visibility : UINT_PTR { Starting, Current, Parked, OpeningDialog };
 
 struct Document {
     HWND window;
@@ -351,6 +358,7 @@ struct Sidebar {
     HMENU previewMenu{};
     Colors colors{};
     std::optional<RevealPlacement> revealPlacement;
+    HWND* nextGroupClose{};
     UINT dpi{};
     DWORD activateAfterClose{};
     LPARAM layoutPass{};
@@ -934,15 +942,42 @@ bool SwitchToWindow(Sidebar& target, HWND source) {
     return switched;
 }
 
+bool HideOpeningDialogOwner(Sidebar& side) {
+    const auto host = side.host;
+    if (IsWindowEnabled(host) || !IsWindowVisible(host)) return false;
+    const auto fileName = GetDlgItem(host, kFileNameId);
+    if (!fileName || GetWindowTextLengthW(fileName) || SendMessageW(side.editor, kEditorGetModify, 0, 0)) return false;
+
+    const auto popup = GetWindow(host, GW_ENABLEDPOPUP);
+    if (popup == host || GetWindow(popup, GW_OWNER) != host || !IsWindowVisible(popup)) return false;
+    wchar_t windowClass[24]{};
+    GetClassNameW(popup, windowClass, ARRAYSIZE(windowClass));
+    if (std::wstring_view(windowClass) != L"#32770" || !GetDlgItem(popup, IDYES) ||
+        !GetDlgItem(popup, IDNO) || !GetDlgItem(popup, IDCANCEL) ||
+        !SetVisibility(host, Visibility::OpeningDialog)) return false;
+
+    // Windhawk 可能在原生提示显示之后才挂载。隐藏空白编辑窗口，保留其拥有的提示。
+    ShowWindow(host, SW_HIDE);
+    ReleaseOpeningCloak(side);
+    const auto members = GroupMembers(host);
+    if (const auto current = CurrentMember(members)) {
+        PostMessageW(current, g_controlMessage, RefreshGroup, 0);
+    } else if (const auto next = NextParked(members)) {
+        PostMessageW(next->window, g_controlMessage, RevealNext, 0);
+    }
+    return true;
+}
+
 void RefreshWindowGroup(Sidebar& side, bool activateNext = false) {
-    if (!g_accepting.load() || side.switching) return;
+    if (!g_accepting.load() || side.switching || !OnCurrentDesktop(side.host) ||
+        GetVisibility(side.host) == Visibility::OpeningDialog ||
+        HideOpeningDialogOwner(side)) return;
     if (side.openingCloaked) {
         if (!IsWindowVisible(side.host)) return;
         const auto source = CurrentMember(GroupMembers(side.host));
         if (!IsIconic(side.host) && source && SwitchToWindow(side, source)) return;
         ReleaseOpeningCloak(side);
     }
-    if (!OnCurrentDesktop(side.host)) return;
     auto ownVisibility = GetVisibility(side.host);
     if (ownVisibility != Visibility::Current && IsWindowVisible(side.host)) {
         if (!SetVisibility(side.host, Visibility::Current)) return;
@@ -977,6 +1012,21 @@ void RefreshWindowGroup(Sidebar& side, bool activateNext = false) {
         return;
     }
     if (side.wide && IsWindowVisible(side.host) && !IsIconic(side.host)) RefreshTabs(side, members);
+}
+
+void ResumeAfterOpeningDialog(Sidebar& side) {
+    if (!g_accepting.load() || !OnCurrentDesktop(side.host) || !CanPark(side.host)) return;
+    const auto source = CurrentMember(GroupMembers(side.host));
+    if (source && SetVisibility(side.host, Visibility::Starting)) {
+        side.openingCloaked = SetCloak(side.host, TRUE);
+        if (side.openingCloaked && SwitchToWindow(side, source)) return;
+        if (IsWindowVisible(side.host)) ShowWindow(side.host, SW_HIDE);
+        ReleaseOpeningCloak(side);
+    }
+
+    if (!SetVisibility(side.host, Visibility::Parked)) return;
+    if (source) PostMessageW(source, g_controlMessage, RefreshGroup, 0);
+    else RefreshWindowGroup(side, true);
 }
 
 void SelectDocument(Sidebar& side, HWND window) {
@@ -1022,6 +1072,41 @@ void CloseDocument(Sidebar& side, HWND window) {
     }
 }
 
+void ClearCloseGroup(HANDLE group) {
+    EnumWindows([](HWND window, LPARAM data) -> BOOL {
+        if (GetPropW(window, kCloseGroupProperty) == reinterpret_cast<HANDLE>(data)) {
+            RemovePropW(window, kCloseGroupProperty);
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(group));
+}
+
+bool StartCloseGroup(Sidebar& side) {
+    if (!g_accepting.load() || GetVisibility(side.host) != Visibility::Current || ForegroundOwner() != side.host) return false;
+    if (GetPropW(side.host, kCloseGroupProperty)) return true;
+    const auto members = GroupMembers(side.host);
+    for (const auto& member : members) {
+        if (member.visibility == Visibility::OpeningDialog || !IsWindowEnabled(member.window)) {
+            SelectDocument(side, member.window);
+            return true;
+        }
+    }
+
+    // 标记点击时的标签。批量关闭期间新打开的文档不参与本次操作。
+    const HANDLE group = side.host;
+    for (const auto& member : members) {
+        if (GetPropW(member.window, kCloseGroupProperty) || !SetPropW(member.window, kCloseGroupProperty, group)) {
+            ClearCloseGroup(group);
+            return true;
+        }
+    }
+    SetFocus(side.editor);
+    if (!PostMessageW(side.host, g_controlMessage, CloseGroupNext, reinterpret_cast<LPARAM>(group))) {
+        ClearCloseGroup(group);
+    }
+    return true;
+}
+
 void NotifyClosing(Sidebar& side) {
     const auto visibility = GetVisibility(side.host);
     if (visibility == Visibility::Starting || !g_accepting.load()) return;
@@ -1038,6 +1123,10 @@ void NotifyClosing(Sidebar& side) {
     if (current) PostMessageW(current, g_controlMessage, RefreshGroup, 0);
     if (next) {
         PostMessageW(next->window, g_controlMessage, RevealNext, next->pid == side.activateAfterClose);
+    }
+    if (side.nextGroupClose) {
+        *side.nextGroupClose = next ? next->window : current;
+        RemovePropW(side.host, kCloseGroupProperty);
     }
 }
 
@@ -1164,6 +1253,12 @@ LRESULT CALLBACK PanelProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT
         case sidebar::tabCloseMessage:
             CloseDocument(side, reinterpret_cast<HWND>(wp));
             return 0;
+        case sidebar::tabNewMessage:
+            if (g_accepting.load() && IsWindowEnabled(side.host)) {
+                SetFocus(side.editor);
+                SendMessageW(side.host, WM_COMMAND, kFileNewWindowCommand, 0);
+            }
+            return 0;
         case WM_SIZE:
             ResizeChildren(side);
             break;
@@ -1279,6 +1374,7 @@ void DestroySidebar(HWND host, bool restoreLayout) {
     const auto visibility = GetVisibility(host);
     RemovePropW(host, kVisibilityProperty);
     RemovePropW(host, kPaneSettingsProperty);
+    if (const auto group = RemovePropW(host, kCloseGroupProperty)) ClearCloseGroup(group);
     KillTimer(host, kGroupTimer);
     KillTimer(host, kPreviewTimer);
     if (side->status) RemoveWindowSubclass(side->status, StatusProc, kChildSubclass);
@@ -1296,7 +1392,7 @@ void DestroySidebar(HWND host, bool restoreLayout) {
     if (side->panel) DestroyWindow(side->panel);
     if (restoreLayout && side->editor) RequestNativeLayout(host);
     ReleaseOpeningCloak(*side);
-    if (restoreLayout && visibility == Visibility::Parked) {
+    if (restoreLayout && (visibility == Visibility::Parked || visibility == Visibility::OpeningDialog)) {
         ShowWindow(host, side->parkedMinimized ? SW_SHOWMINNOACTIVE : SW_SHOWNA);
     }
 }
@@ -1311,6 +1407,9 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp, DWORD
             case RefreshLayout: if (side) FinishDpiLayout(*side, lp); break;
             case RefreshGroup: if (side) RefreshWindowGroup(*side); break;
             case SwitchIn: if (side) SwitchToWindow(*side, reinterpret_cast<HWND>(lp)); break;
+            case SwitchBeforeClose:
+                if (side && SwitchToWindow(*side, reinterpret_cast<HWND>(lp))) DwmFlush();
+                break;
             case RevealNext: if (side) RefreshWindowGroup(*side, lp != 0); break;
             case RefreshDocument: if (side) RefreshPreviewDocument(*side); break;
             case PreviewReady: if (side) side->preview.showResult(); break;
@@ -1337,6 +1436,23 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp, DWORD
                     PostMessageW(window, WM_CLOSE, 0, 0);
                 }
                 break;
+            case CloseGroupNext: {
+                const auto group = reinterpret_cast<HANDLE>(lp);
+                if (!side || side->nextGroupClose || !group || GetPropW(window, kCloseGroupProperty) != group) break;
+                HWND successor = nullptr;
+                if (g_accepting.load() && GetVisibility(window) == Visibility::Current &&
+                    IsWindowVisible(window) && IsWindowEnabled(window) && ForegroundOwner() == window) {
+                    side->nextGroupClose = &successor;
+                    SendMessageW(window, WM_COMMAND, kFileExitCommand, 0);
+                    if (auto* remaining = static_cast<Sidebar*>(GetPropW(window, kStateProperty)); remaining == side) {
+                        remaining->nextGroupClose = nullptr;
+                    }
+                }
+                // 等原版保存和退出结束后再处理下一份文档。取消时没有接续窗口。
+                if (!successor || GetPropW(successor, kCloseGroupProperty) != group ||
+                    !PostMessageW(successor, g_controlMessage, CloseGroupNext, lp)) ClearCloseGroup(group);
+                break;
+            }
         }
         return 0;
     }
@@ -1346,8 +1462,14 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp, DWORD
         // Explorer 重建任务栏时，原版会为所有隐藏窗口补建托盘图标。
         if (message == g_taskbarCreated && GetVisibility(window) == Visibility::Parked) return 0;
         switch (message) {
+            case WM_SYSCOMMAND:
+                if ((wp & 0xFFF0) == SC_CLOSE && StartCloseGroup(*side)) return 0;
+                break;
             case WM_ENABLE:
-                if (!wp && side->openingCloaked) ReleaseOpeningCloak(*side);
+                if (!wp) {
+                    ReleaseOpeningCloak(*side);
+                    PostMessageW(window, g_controlMessage, RefreshGroup, 0);
+                }
                 break;
             case WM_SIZE:
                 if (wp != SIZE_MINIMIZED) BindStatusBar(*side);
@@ -1358,7 +1480,9 @@ LRESULT CALLBACK HostProc(HWND window, UINT message, WPARAM wp, LPARAM lp, DWORD
                 break;
             case WM_TIMER:
                 if (wp == kGroupTimer) {
-                    RefreshWindowGroup(*side);
+                    // 等原版处理完提示结果。取消时，原版先投递关闭消息。
+                    if (GetVisibility(window) == Visibility::OpeningDialog) ResumeAfterOpeningDialog(*side);
+                    else RefreshWindowGroup(*side);
                     return 0;
                 }
                 if (wp == kPreviewTimer) {
@@ -1471,10 +1595,14 @@ BOOL WINAPI DestroyWindowHook(HWND window) {
     if (g_accepting.load() && GetVisibility(window) == Visibility::Current &&
         GetWindowThreadProcessId(window, nullptr) == GetCurrentThreadId() && ForegroundOwner() == window) {
         if (auto* side = static_cast<Sidebar*>(GetPropW(window, kStateProperty))) {
-            // 原版确认关闭后，在系统撤走前台焦点之前授权接续窗口。
+            // 原版已确认关闭。保留当前画面，等接续窗口完成重绘并接过前台焦点后再销毁。
             const auto members = GroupMembers(window);
             const auto next = NextParked(members);
             side->activateAfterClose = next && AllowSetForegroundWindow(next->pid) ? next->pid : 0;
+            if (side->activateAfterClose && std::ranges::count(members, Visibility::Current, &Member::visibility) == 1) {
+                SendMessageTimeoutW(next->window, g_controlMessage, SwitchBeforeClose, reinterpret_cast<LPARAM>(window),
+                                    SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 250, nullptr);
+            }
         }
     }
     return g_destroyWindow(window);
@@ -1731,6 +1859,12 @@ HWND TabList::create(HWND parent, UINT id) {
         return nullptr;
     }
     window_ = window;
+    newButton_ = CreateWindowExW(0, WC_BUTTONW, L"新建空白文档", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
+                                0, 0, 0, 0, window, nullptr, instance, nullptr);
+    if (!newButton_) {
+        DestroyWindow(window);
+        return nullptr;
+    }
     closeButton_ = CreateWindowExW(0, WC_BUTTONW, L"关闭文档", WS_CHILD | BS_OWNERDRAW,
                                   0, 0, 0, 0, window, nullptr, instance, nullptr);
     if (closeButton_ && !SetWindowSubclass(closeButton_, buttonProcedure, tabSubclass, reinterpret_cast<DWORD_PTR>(this))) {
@@ -1740,6 +1874,10 @@ HWND TabList::create(HWND parent, UINT id) {
     InitCommonControlsEx(&controls);
     tooltip_ = CreateWindowExW(WS_EX_TOOLWINDOW, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX,
         CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, window, nullptr, instance, nullptr);
+    if (tooltip_) {
+        auto tip = tabTool(window_, newButton_);
+        SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+    }
     SetWindowTheme(window, appearance_ == Appearance::Dark ? L"DarkMode_Explorer" : L"Explorer", nullptr);
     return window;
 }
@@ -1883,11 +2021,14 @@ void TabList::layout(ScrollAnchor anchor) {
 int TabList::viewHeight() const {
     RECT client{};
     GetClientRect(window_, &client);
-    return client.bottom;
+    return std::max(0, static_cast<int>(client.bottom) - newButtonHeight());
 }
 
 void TabList::scrollTo(int position) {
-    const int height = viewHeight();
+    RECT client{};
+    GetClientRect(window_, &client);
+    const int buttonHeight = std::min(newButtonHeight(), static_cast<int>(client.bottom));
+    const int height = client.bottom - buttonHeight;
     scroll_ = std::clamp(position, 0, std::max(0, totalHeight_ - std::max(1, height)));
     SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL,
                     0, std::max(totalHeight_ - 1, 0), static_cast<UINT>(height), scroll_, 0};
@@ -1903,6 +2044,10 @@ void TabList::scrollTo(int position) {
                                    SWP_NOACTIVATE | SWP_NOZORDER);
     }
     if (placement) EndDeferWindowPos(placement);
+    if (newButton_) {
+        SetWindowPos(newButton_, nullptr, 0, std::min(totalHeight_, height), client.right, buttonHeight,
+                     SWP_NOACTIVATE | SWP_NOZORDER);
+    }
     if (closeKey_ && GetCapture() != closeButton_) {
         hideCloseButton();
         updateCloseButton();
@@ -1947,23 +2092,37 @@ void TabList::updateCloseButton() {
                  size, size, SWP_NOACTIVATE | SWP_SHOWWINDOW);
 }
 
-void TabList::drawCloseButton(const DRAWITEMSTRUCT& item) const {
+void TabList::drawActionButton(const DRAWITEMSTRUCT& item) const {
     const auto colors = palette(appearance_);
     const auto dc = item.hDC;
     const auto& rect = item.rcItem;
-    fillTabRect(dc, rect, (item.itemState & ODS_SELECTED) ? colors.selection : colors.code);
+    const bool newDocument = item.hwndItem == newButton_;
+    const auto background = newDocument ? colors.surface : colors.code;
+    fillTabRect(dc, rect, (item.itemState & ODS_SELECTED) ? colors.selection : background);
     const int x = (rect.left + rect.right) / 2;
     const int y = (rect.top + rect.bottom) / 2;
     const int radius = (rect.bottom - rect.top) / 4;
     const auto pen = CreatePen(PS_SOLID, std::max(1, lineStep_ / 12), colors.text.value());
     if (!pen) return;
     const auto previous = SelectObject(dc, pen);
-    MoveToEx(dc, x - radius, y - radius, nullptr);
-    LineTo(dc, x + radius + 1, y + radius + 1);
-    MoveToEx(dc, x - radius, y + radius, nullptr);
-    LineTo(dc, x + radius + 1, y - radius - 1);
+    if (newDocument) {
+        MoveToEx(dc, x - radius, y, nullptr);
+        LineTo(dc, x + radius + 1, y);
+        MoveToEx(dc, x, y - radius, nullptr);
+        LineTo(dc, x, y + radius + 1);
+    } else {
+        MoveToEx(dc, x - radius, y - radius, nullptr);
+        LineTo(dc, x + radius + 1, y + radius + 1);
+        MoveToEx(dc, x - radius, y + radius, nullptr);
+        LineTo(dc, x + radius + 1, y - radius - 1);
+    }
     SelectObject(dc, previous);
     DeleteObject(pen);
+    if (newDocument && (item.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) {
+        auto focus = rect;
+        InflateRect(&focus, -gap_, -gap_);
+        if (!IsRectEmpty(&focus)) DrawFocusRect(dc, &focus);
+    }
 }
 
 bool TabList::prepareTarget() {
@@ -2037,6 +2196,7 @@ LRESULT CALLBACK TabList::windowProcedure(HWND window, UINT message, WPARAM w, L
     if (message == WM_NCDESTROY) {
         RemoveWindowSubclass(window, windowProcedure, id);
         self->window_ = nullptr;
+        self->newButton_ = nullptr;
         self->rows_.clear();
         self->tabs_.clear();
         self->active_ = 0;
@@ -2117,7 +2277,7 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
     }
     case WM_DRAWITEM: {
         const auto& item = *reinterpret_cast<const DRAWITEMSTRUCT*>(l);
-        if (item.hwndItem == closeButton_) drawCloseButton(item);
+        if (item.hwndItem == closeButton_ || item.hwndItem == newButton_) drawActionButton(item);
         else draw(item);
         return TRUE;
     }
@@ -2125,7 +2285,13 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
         auto* tip = reinterpret_cast<NMTTDISPINFOW*>(l);
         if (tip->hdr.hwndFrom != tooltip_) break;
         if (tip->hdr.code == TTN_GETDISPINFOW) {
-            const int i = index(reinterpret_cast<HWND>(tip->hdr.idFrom));
+            const auto button = reinterpret_cast<HWND>(tip->hdr.idFrom);
+            if (button == newButton_) {
+                GetWindowTextW(newButton_, tip->szText, ARRAYSIZE(tip->szText));
+                tip->lpszText = tip->szText;
+                return 0;
+            }
+            const int i = index(button);
             if (i >= 0 && static_cast<std::size_t>(i) < tabs_.size()) tip->lpszText = tabs_[i].title.data();
             return 0;
         }
@@ -2144,8 +2310,17 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
         }
         break;
     }
+    case WM_LBUTTONDBLCLK:
+        if (GET_Y_LPARAM(l) >= totalHeight_ + newButtonHeight()) {
+            PostMessageW(GetParent(window_), tabNewMessage, 0, 0);
+        }
+        return 0;
     case WM_COMMAND: {
         const auto button = reinterpret_cast<HWND>(l);
+        if (button && button == newButton_) {
+            if (HIWORD(w) == BN_CLICKED) PostMessageW(GetParent(window_), tabNewMessage, 0, 0);
+            return 0;
+        }
         if (button && button == closeButton_) {
             if (HIWORD(w) == BN_CLICKED && closeKey_) {
                 PostMessageW(GetParent(window_), tabCloseMessage, static_cast<WPARAM>(closeKey_), 0);
@@ -3717,18 +3892,204 @@ std::string metafileRtf(gdi::Metafile& metafile, int widthDip, int heightDip) {
     return out;
 }
 
+// Both diagram types embed the same vector format, which RichEdit can scale at the editor's DPI.
+template<class Draw>
+std::string recordPicture(int width, int height, const Palette& colors, Draw draw) {
+    const HDC screen = GetDC(nullptr);
+    if (!screen) return {};
+    gdi::Metafile metafile(screen, gdi::Rect{0, 0, width, height},
+                           gdi::MetafileFrameUnitPixel, gdi::EmfTypeEmfPlusDual);
+    ReleaseDC(nullptr, screen);
+    {
+        gdi::Graphics graphics(&metafile);
+        if (graphics.GetLastStatus() != gdi::Ok) return {};
+        graphics.Clear(color(colors.canvas));
+        graphics.SetPageUnit(gdi::UnitPixel);
+        graphics.SetSmoothingMode(gdi::SmoothingModeAntiAlias);
+        graphics.SetTextRenderingHint(gdi::TextRenderingHintAntiAliasGridFit);
+        draw(graphics);
+    }
+    return metafileRtf(metafile, width, height);
+}
+
+std::wstring_view trimSequenceLine(std::wstring_view text) {
+    const auto first = text.find_first_not_of(L" \t\r\n");
+    return first == text.npos ? std::wstring_view{} : text.substr(first, text.find_last_not_of(L" \t\r\n") - first + 1);
+}
+
+struct Sequence {
+    enum class Kind { Message, Alt, Else, End };
+    struct Participant { std::wstring_view id, label; };
+    struct Event {
+        Kind kind;
+        std::wstring_view label;
+        size_t from{}, to{};
+        bool dashed{};
+    };
+    std::vector<Participant> people;
+    std::vector<Event> events;
+};
+
+bool parseSequence(std::wstring_view source, Sequence& seq) {
+    auto participant = [&](std::wstring_view id) -> size_t {
+        if (id.empty() || id.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_") != id.npos)
+            return SIZE_MAX;
+        for (size_t i = 0; i < seq.people.size(); ++i)
+            if (seq.people[i].id == id) return i;
+        if (seq.people.size() >= 16) return SIZE_MAX;
+        seq.people.push_back({id, id});
+        return seq.people.size() - 1;
+    };
+    bool header = false, branch = false, hasMessage = false;
+    while (!source.empty()) {
+        const auto end = source.find(L'\n');
+        auto line = trimSequenceLine(source.substr(0, end));
+        source.remove_prefix(end == source.npos ? source.size() : end + 1);
+        if (line.empty() || line.starts_with(L"%%")) continue;
+        if (!header) {
+            if (line != L"sequenceDiagram") return false;
+            header = true;
+            continue;
+        }
+        if (seq.events.size() >= 200) return false;
+        auto tokenEnd = line.find_first_of(L" \t");
+        auto token = line.substr(0, tokenEnd);
+        auto rest = tokenEnd == line.npos ? std::wstring_view{} : trimSequenceLine(line.substr(tokenEnd));
+        if (token == L"participant") {
+            auto idEnd = rest.find_first_of(L" \t");
+            size_t index = participant(rest.substr(0, idEnd));
+            if (index == SIZE_MAX) return false;
+            if (idEnd != rest.npos) {
+                auto alias = trimSequenceLine(rest.substr(idEnd));
+                if (!alias.starts_with(L"as ") && !alias.starts_with(L"as\t")) return false;
+                alias = trimSequenceLine(alias.substr(3));
+                if (alias.empty()) return false;
+                seq.people[index].label = alias;
+            }
+        } else if (token == L"alt" || token == L"else") {
+            if ((token == L"alt") == branch || rest.empty()) return false;
+            branch = true;
+            seq.events.push_back({token == L"alt" ? Sequence::Kind::Alt : Sequence::Kind::Else, rest});
+        } else if (line == L"end") {
+            if (!branch) return false;
+            branch = false;
+            seq.events.push_back({Sequence::Kind::End, {}});
+        } else {
+            const auto dash = line.find(L'-'), colon = line.find(L':');
+            if (dash == line.npos || colon == line.npos || colon <= dash) return false;
+            auto arrowText = line.substr(dash, colon - dash);
+            const bool dashed = arrowText.starts_with(L"-->>");
+            if (!dashed && !arrowText.starts_with(L"->>")) return false;
+            const size_t from = participant(trimSequenceLine(line.substr(0, dash)));
+            const size_t to = participant(trimSequenceLine(arrowText.substr(dashed ? 4 : 3)));
+            auto label = trimSequenceLine(line.substr(colon + 1));
+            if (from == SIZE_MAX || to == SIZE_MAX || label.empty()) return false;
+            seq.events.push_back({Sequence::Kind::Message, label, from, to, dashed});
+            hasMessage = true;
+        }
+    }
+    return hasMessage && !branch;
+}
+
+std::string sequencePicture(const Sequence& seq, int widthDip, const Palette& colors,
+                            gdi::Graphics& sizing, const gdi::Font& font) {
+    const int width = std::min(widthDip, 1400);
+    const float margin = 6, gap = 4;
+    const float column = (width - 2 * margin) / static_cast<float>(seq.people.size());
+    if (column < 28) return {};
+    const auto x = [&](size_t person) { return margin + (person + 0.5f) * column; };
+    gdi::StringFormat format;
+    format.SetAlignment(gdi::StringAlignmentCenter);
+    format.SetLineAlignment(gdi::StringAlignmentCenter);
+    auto textSize = [&](std::wstring_view text, float available) {
+        gdi::RectF bounds;
+        sizing.MeasureString(text.data(), static_cast<INT>(text.size()), &font,
+                             gdi::RectF(0, 0, available, 8192), &format, &bounds);
+        return mermaid::Size{std::min(available, std::ceil(bounds.Width) + 2), std::ceil(bounds.Height) + 4};
+    };
+    float header = 32;
+    for (const auto& p : seq.people)
+        header = std::max(header, textSize(p.label, column - gap - 4).height + 4);
+
+    struct Row { std::wstring label; gdi::RectF area; float lineY; };
+    std::vector<Row> rows;
+    float y = margin + header + 8;
+    for (const auto& event : seq.events) {
+        Row row{};
+        row.label = event.label;
+        if (event.kind == Sequence::Kind::Message) {
+            const float available = width - 4 * margin;
+            auto size = textSize(row.label, available);
+            float center = (x(event.from) + x(event.to)) * 0.5f;
+            const float left = std::clamp(center - size.width * 0.5f, 2 * margin, width - 2 * margin - size.width);
+            row.area = {left, y, size.width, size.height};
+            row.lineY = row.area.GetBottom() + 3;
+            y = row.lineY + (event.from == event.to ? 21 : 10);
+        } else if (event.kind != Sequence::Kind::End) {
+            row.label.insert(0, event.kind == Sequence::Kind::Alt ? L"alt   " : L"else   ");
+            const float available = width - 4 * margin;
+            auto size = textSize(row.label, available);
+            row.area = {2 * margin, y, available, size.height + 2};
+            y = row.area.GetBottom() + 4;
+        } else {
+            row.lineY = y;
+            y += 8;
+        }
+        if (y > 3200) return {};
+        rows.push_back(std::move(row));
+    }
+    const int height = static_cast<int>(std::ceil(y + margin));
+    return recordPicture(width, height, colors, [&](gdi::Graphics& graphics) {
+        gdi::Pen lifeline(color(colors.border), 1), solid(color(colors.secondary), 1.4f),
+                 dashed(color(colors.secondary), 1.4f), frame(color(colors.link), 1);
+        lifeline.SetDashStyle(gdi::DashStyleDot);
+        dashed.SetDashStyle(gdi::DashStyleDash);
+        gdi::SolidBrush ink(color(colors.text)), arrowInk(color(colors.secondary)), canvas(color(colors.canvas)), band(color(colors.code));
+        auto text = [&](std::wstring_view label, const gdi::RectF& area) {
+            graphics.DrawString(label.data(), static_cast<INT>(label.size()), &font, area, &format, &ink);
+        };
+        for (size_t i = 0; i < seq.people.size(); ++i) {
+            const float cx = x(i);
+            graphics.DrawLine(&lifeline, cx, margin + header, cx, y);
+            gdi::RectF box(cx - (column - gap) / 2, margin, column - gap, header);
+            drawShape(graphics, box, mermaid::NodeShape::Rectangle, {}, colors.code, colors.link);
+            box.Inflate(-2, 0);
+            text(seq.people[i].label, box);
+        }
+        float branchTop = 0;
+        for (size_t i = 0; i < rows.size(); ++i) {
+            const auto& event = seq.events[i];
+            const auto& row = rows[i];
+            if (event.kind == Sequence::Kind::Message) {
+                graphics.FillRectangle(&canvas, row.area);
+                text(row.label, row.area);
+                const auto* pen = event.dashed ? &dashed : &solid;
+                const float a = x(event.from), b = x(event.to), line = row.lineY;
+                if (a == b) {
+                    const float side = a + (event.from + 1 == seq.people.size() ? -1 : 1) * std::min(24.0f, column / 2 - 2);
+                    const gdi::PointF loop[]{{a, line}, {side, line}, {side, line + 12}, {a, line + 12}};
+                    graphics.DrawLines(pen, loop, 4);
+                    arrow(graphics, arrowInk, loop[3], loop[2]);
+                } else {
+                    graphics.DrawLine(pen, a, line, b, line);
+                    arrow(graphics, arrowInk, {b, line}, {a, line});
+                }
+            } else if (event.kind == Sequence::Kind::End) {
+                graphics.DrawRectangle(&frame, margin, branchTop, width - 2 * margin, row.lineY - branchTop);
+            } else {
+                graphics.FillRectangle(&band, margin, row.area.Y, width - 2 * margin, row.area.Height);
+                if (event.kind == Sequence::Kind::Alt) branchTop = row.area.Y;
+                else graphics.DrawLine(&dashed, margin, row.area.Y, width - margin, row.area.Y);
+                text(row.label, row.area);
+            }
+        }
+    });
+}
+
 } // namespace
 
 std::string mermaidPicture(std::wstring_view source, int widthDip, Appearance appearance) {
     if (source.empty() || source.size() > 16 * 1024 || widthDip < 100) return {};
-    const int length = static_cast<int>(source.size());
-    const int utf8Length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, source.data(), length, nullptr, 0, nullptr, nullptr);
-    if (!utf8Length) return {};
-    std::string utf8(static_cast<std::size_t>(utf8Length), '\0');
-    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, source.data(), length, utf8.data(), utf8Length, nullptr, nullptr);
-    const auto parsed = mermaid::parse(utf8);
-    const auto& diagram = parsed.diagram;
-    if (!parsed.success || diagram.nodes.size() > 100 || diagram.edges.size() > 200 || diagram.subgraphs.size() > 20) return {};
 
     // A rendering call owns GDI+ so its shutdown runs outside DLL detach.
     const DrawingSession drawing;
@@ -3741,6 +4102,17 @@ std::string mermaidPicture(std::wstring_view source, int widthDip, Appearance ap
     gdi::Bitmap sizingSurface(1, 1, PixelFormat32bppPARGB);
     gdi::Graphics sizing(&sizingSurface);
     sizing.SetPageUnit(gdi::UnitPixel);
+    const auto colors = palette(appearance);
+    Sequence seq;
+    if (parseSequence(source, seq)) return sequencePicture(seq, widthDip, colors, sizing, detailFont);
+    const int length = static_cast<int>(source.size());
+    const int utf8Length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, source.data(), length, nullptr, 0, nullptr, nullptr);
+    if (!utf8Length) return {};
+    std::string utf8(static_cast<std::size_t>(utf8Length), '\0');
+    WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, source.data(), length, utf8.data(), utf8Length, nullptr, nullptr);
+    auto parsed = mermaid::parse(utf8);
+    auto& diagram = parsed.diagram;
+    if (!parsed.success || diagram.nodes.size() > 100 || diagram.edges.size() > 200 || diagram.subgraphs.size() > 20) return {};
     auto options = mermaid::drawingOptions(1);
     options.rankGap = 52;
     std::vector<Label> nodes, groups, edges;
@@ -3764,41 +4136,72 @@ std::string mermaidPicture(std::wstring_view source, int widthDip, Appearance ap
         options.edgeLabels.push_back(label.text.empty() ? label.size : mermaid::Size{label.size.width + 8, label.size.height + 4});
     }
 
-    const auto layout = mermaid::layout(diagram, nodeSizes, options);
-    const auto placed = mermaid::place(diagram, layout, options, 0, 0);
-    if (placed.nodes.empty()) return {};
-    mermaid::Rect extent = placed.nodes.front();
-    const auto include = [&](mermaid::Rect area) {
-        if (mermaid::isEmpty(area)) return;
-        extent.left = std::min(extent.left, area.left);
-        extent.top = std::min(extent.top, area.top);
-        extent.right = std::max(extent.right, area.right);
-        extent.bottom = std::max(extent.bottom, area.bottom);
-    };
-    for (const auto area : placed.nodes) include(area);
-    for (const auto area : placed.groups) include(area);
-    for (const auto& route : placed.edges) {
-        for (const auto point : route.points) include({point.x, point.y, point.x, point.y});
-        if (route.hasLabel) include(route.label);
-    }
     constexpr float padding = 10;
-    const float width = extent.right - extent.left + 2 * padding, height = extent.bottom - extent.top + 2 * padding;
-    const float fit = std::min({1.0f, static_cast<float>(std::min(widthDip, 1400)) / width, 1600.0f / height});
+    struct FlowPicture {
+        mermaid::Placement placed;
+        mermaid::Rect extent;
+        float width, height, fit;
+    };
+    auto arrange = [&](bool sideTitles) {
+        // Reserve a title column in a reflowed chart. Incoming vertical arrows can
+        // then cross nested frames without passing through their captions.
+        auto slots = nodeSizes;
+        float titleColumn = 0;
+        if (sideTitles && !groups.empty()) {
+            titleColumn = *std::max_element(options.groupTitles.begin(), options.groupTitles.end());
+            for (auto& slot : slots) slot.width += titleColumn;
+        }
+        for (size_t i = 0; i < diagram.subgraphs.size(); ++i) {
+            const auto& members = diagram.subgraphs[i].nodes;
+            if (members.size() == 1)
+                slots[members[0]].width = std::max(slots[members[0]].width, groups[i].size.width);
+        }
+        auto layout = mermaid::layout(diagram, slots, options);
+        // Keep the measured node size and connect to its visible outline.
+        for (size_t i = 0; i < layout.nodes.size(); ++i) {
+            auto& area = layout.nodes[i];
+            area.left += (slots[i].width - nodeSizes[i].width + titleColumn) * 0.5f;
+            area.right = area.left + nodeSizes[i].width;
+        }
+        FlowPicture picture{};
+        picture.placed = mermaid::place(diagram, layout, options, 0, 0);
+        picture.placed.groups = std::move(layout.groups);
+        if (picture.placed.nodes.empty()) return picture;
+        auto& extent = picture.extent = picture.placed.nodes.front();
+        const auto include = [&](mermaid::Rect area) {
+            if (mermaid::isEmpty(area)) return;
+            extent.left = std::min(extent.left, area.left);
+            extent.top = std::min(extent.top, area.top);
+            extent.right = std::max(extent.right, area.right);
+            extent.bottom = std::max(extent.bottom, area.bottom);
+        };
+        for (const auto area : picture.placed.nodes) include(area);
+        for (const auto area : picture.placed.groups) include(area);
+        for (const auto& route : picture.placed.edges) {
+            for (const auto point : route.points) include({point.x, point.y, point.x, point.y});
+            if (route.hasLabel) include(route.label);
+        }
+        picture.width = extent.right - extent.left + 2 * padding;
+        picture.height = extent.bottom - extent.top + 2 * padding;
+        picture.fit = std::min({1.0f, static_cast<float>(std::min(widthDip, 1400)) / picture.width,
+                                1600.0f / picture.height});
+        return picture;
+    };
+    auto picture = arrange(false);
+    bool sideTitles = false;
+    using Direction = mermaid::Direction;
+    if (picture.fit < 0.8f && (diagram.direction == Direction::LeftToRight || diagram.direction == Direction::RightToLeft)) {
+        diagram.direction = diagram.direction == Direction::LeftToRight ? Direction::TopToBottom : Direction::BottomToTop;
+        auto vertical = arrange(true);
+        if (vertical.fit > picture.fit) {
+            picture = std::move(vertical);
+            sideTitles = true;
+        }
+    }
+    const auto& [placed, extent, width, height, fit] = picture;
     if (fit < 0.45f) return {};
     const int displayWidth = static_cast<int>(std::ceil(width * fit)), displayHeight = static_cast<int>(std::ceil(height * fit));
-    const HDC screen = GetDC(nullptr);
-    if (!screen) return {};
-    gdi::Metafile metafile(screen, gdi::Rect{0, 0, displayWidth, displayHeight},
-                           gdi::MetafileFrameUnitPixel, gdi::EmfTypeEmfPlusDual);
-    ReleaseDC(nullptr, screen);
-    {
-        gdi::Graphics graphics(&metafile);
-        if (graphics.GetLastStatus() != gdi::Ok) return {};
-        const auto colors = palette(appearance);
-        graphics.Clear(color(colors.canvas));
-        graphics.SetPageUnit(gdi::UnitPixel);
-        graphics.SetSmoothingMode(gdi::SmoothingModeAntiAlias);
-        graphics.SetTextRenderingHint(gdi::TextRenderingHintAntiAliasGridFit);
+    return recordPicture(displayWidth, displayHeight, colors, [&](gdi::Graphics& graphics) {
         const gdi::Matrix transform(fit, 0, 0, fit, (padding - extent.left) * fit, (padding - extent.top) * fit);
         graphics.SetTransform(&transform);
 
@@ -3808,6 +4211,10 @@ std::string mermaidPicture(std::wstring_view source, int widthDip, Appearance ap
             const auto& style = diagram.subgraphs[i].style;
             drawShape(graphics, area, mermaid::NodeShape::Rectangle, style, colors.surface, colors.border);
             area.Height = options.groupTitle;
+            if (sideTitles) {
+                area.X += options.groupPad;
+                area.Width = groups[i].size.width + 2;
+            }
             drawLabel(graphics, detailFont, format, groups[i], area, style.hasText ? color(style.text) : color(colors.text));
         }
         for (std::size_t i = 0; i < placed.edges.size(); ++i) drawEdge(graphics, diagram.edges[i], placed.edges[i], colors.secondary);
@@ -3828,8 +4235,7 @@ std::string mermaidPicture(std::wstring_view source, int widthDip, Appearance ap
             graphics.FillRectangle(&back, area);
             drawLabel(graphics, detailFont, format, edges[i], area, color(colors.text));
         }
-    }
-    return metafileRtf(metafile, displayWidth, displayHeight);
+    });
 }
 
 } // namespace sidebar
