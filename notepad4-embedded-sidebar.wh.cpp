@@ -2,7 +2,7 @@
 // @id              notepad4-embedded-sidebar
 // @name            Notepad4 内嵌侧栏
 // @description     在 Notepad4 主窗口内切换文档并预览 Markdown
-// @version         0.3.10
+// @version         0.3.12
 // @author          Ancho
 // @include         %USERPROFILE%\Downloads\Compressed\Notepad4_HD_zh-Hans_AVX2_v26.10r6392\Notepad4.exe
 // @architecture    amd64
@@ -17,7 +17,9 @@
 
 ## 使用
 
-- 点击左栏最后一个标签下方的「＋」，或双击标签下方的空白处，新建空白文档。标签排满时，「＋」固定在左栏底部。点击标签切换文档。
+- 点击标签切换文档。新打开的文件和新建的空白文档都追加到左栏末尾。
+- 双击文件标签，在资源管理器中打开文件所在目录并定位该文件。未保存的空白文档没有所在目录。
+- 点击左栏最后一个标签下方的「＋」，或双击标签下方的空白处，新建空白文档。标签排满时，「＋」固定在左栏底部。
 - 鼠标悬浮在标签上时，点击右侧「×」可关闭对应文档。关闭当前文档后，剩余窗口沿用当前的位置和大小。
 - 点击主窗口右上角的「×」可依次关闭当前标签组。遇到未保存的修改时，选择「取消」会停止本次批量关闭。
 - 拖动左栏右缘调整宽度，点击箭头收起或展开。左栏顶部的「完整路径」会让长路径自动换行。
@@ -206,6 +208,8 @@ namespace sidebar {
 inline constexpr UINT tabActivateMessage = WM_APP + 9;
 inline constexpr UINT tabCloseMessage = WM_APP + 10;
 inline constexpr UINT tabNewMessage = WM_APP + 11;
+inline constexpr UINT tabOpenFolderMessage = WM_APP + 12;
+inline constexpr wchar_t tabClickProperty[] = L"Windhawk.Notepad4EmbeddedSidebar.TabClick";
 
 class TabList {
 public:
@@ -237,7 +241,8 @@ private:
     static LRESULT CALLBACK buttonProcedure(HWND, UINT, WPARAM, LPARAM, UINT_PTR, DWORD_PTR);
     LRESULT message(UINT message, WPARAM w, LPARAM l);
     int index(HWND button) const;
-    void activate(int index) const;
+    void activate(int index, LPARAM click = 0) const;
+    bool continueTabClick(LPARAM click) const;
     ScrollAnchor scrollAnchor() const;
     void layout(ScrollAnchor anchor);
     int newButtonHeight() const { return lineStep_ + 2 * padY_; }
@@ -254,6 +259,7 @@ private:
     std::vector<Tab> tabs_;
     std::vector<Row> rows_;
     std::uint64_t active_{}, closeKey_{};
+    LPARAM mouseDown_{}, mouseClick_{};
     Appearance appearance_ = Appearance::Light;
     bool fullPaths_{};
     int scroll_{}, totalHeight_{}, width_{}, wheelRemainder_{};
@@ -298,6 +304,7 @@ constexpr int kStatusId = 0xFB00;
 constexpr int kFileNameId = 0xFB05; // Notepad4 的隐藏文件名控件。
 constexpr UINT kFileNewWindowCommand = 40011; // Notepad4 的 IDM_FILE_NEWWINDOW。
 constexpr UINT kFileExitCommand = 40021; // Notepad4 的 IDM_FILE_EXIT，走原版保存提示。
+constexpr UINT kFileOpenContainingFolderCommand = 40023; // Notepad4 的 IDM_FILE_OPEN_CONTAINING_FOLDER。
 constexpr int kStatusPartCount = 13;
 constexpr int kStatusSpacerPart = 6;
 constexpr int kRailWidth = 34;
@@ -327,6 +334,7 @@ struct Document {
     HWND window;
     DWORD pid;
     std::wstring title;
+    std::uint64_t processCreated;
     int instance = 1;
     bool operator==(const Document&) const = default;
 };
@@ -781,15 +789,25 @@ bool CanPark(HWND host) {
     }, reinterpret_cast<LPARAM>(host));
 }
 
+std::uint64_t ProcessCreationTime(DWORD pid) {
+    const auto process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!process) return UINT64_MAX;
+    FILETIME created{}, exited{}, kernel{}, user{};
+    const bool found = GetProcessTimes(process, &created, &exited, &kernel, &user);
+    CloseHandle(process);
+    return found ? (std::uint64_t{created.dwHighDateTime} << 32) | created.dwLowDateTime : UINT64_MAX;
+}
+
 void RefreshTabs(Sidebar& side, const std::vector<Member>& members) {
     std::vector<Document> documents;
     documents.reserve(members.size());
     for (const auto& member : members) {
         auto title = WindowCaption(member.window);
-        if (!title.empty()) documents.push_back({member.window, member.pid, std::move(title)});
+        if (!title.empty()) documents.push_back({member.window, member.pid, std::move(title), ProcessCreationTime(member.pid)});
     }
-    // EnumWindows 按 Z 顺序枚举。用进程和窗口标识保持切换前后的行顺序。
+    // 进程 ID 会被复用，按 Notepad4 实例的创建时间保持文档的打开顺序。
     std::sort(documents.begin(), documents.end(), [](const Document& left, const Document& right) {
+        if (left.processCreated != right.processCreated) return left.processCreated < right.processCreated;
         if (left.pid != right.pid) return left.pid < right.pid;
         return reinterpret_cast<UINT_PTR>(left.window) < reinterpret_cast<UINT_PTR>(right.window);
     });
@@ -1029,7 +1047,7 @@ void ResumeAfterOpeningDialog(Sidebar& side) {
     else RefreshWindowGroup(side, true);
 }
 
-void SelectDocument(Sidebar& side, HWND window) {
+void SelectDocument(Sidebar& side, HWND window, LPARAM click = 0) {
     const auto found = std::find_if(side.documents.begin(), side.documents.end(),
                                     [&](const Document& item) { return item.window == window; });
     if (found == side.documents.end()) return;
@@ -1044,7 +1062,12 @@ void SelectDocument(Sidebar& side, HWND window) {
         if (popup != document.window && IsWindowVisible(popup) && GetAncestor(popup, GA_ROOTOWNER) == document.window) {
             SetForegroundWindow(popup);
         }
-    } else if (GetVisibility(document.window) == Visibility::Current && IsWindowVisible(document.window)) {
+        return;
+    }
+    // 第一次单击会切换主窗口。把鼠标消息的时间和屏幕坐标传给目标窗口识别第二次按下。
+    if (click) SetPropW(document.window, sidebar::tabClickProperty, reinterpret_cast<HANDLE>(click));
+    else RemovePropW(document.window, sidebar::tabClickProperty);
+    if (GetVisibility(document.window) == Visibility::Current && IsWindowVisible(document.window)) {
         if (IsIconic(document.window)) ShowWindowAsync(document.window, SW_RESTORE);
         SetForegroundWindow(document.window);
     } else if (AllowSetForegroundWindow(pid)) {
@@ -1248,8 +1271,20 @@ LRESULT CALLBACK PanelProc(HWND window, UINT message, WPARAM wp, LPARAM lp, UINT
     auto& side = *reinterpret_cast<Sidebar*>(data);
     switch (message) {
         case sidebar::tabActivateMessage:
-            SelectDocument(side, reinterpret_cast<HWND>(wp));
+            SelectDocument(side, reinterpret_cast<HWND>(wp), lp);
             return 0;
+        case sidebar::tabOpenFolderMessage: {
+            const auto target = reinterpret_cast<HWND>(wp);
+            const auto document = std::ranges::find(side.documents, target, &Document::window);
+            DWORD pid = 0;
+            GetWindowThreadProcessId(target, &pid);
+            if (g_accepting.load() && document != side.documents.end() && document->pid == pid &&
+                IsWindowEnabled(target) && IsPeer(side.host, target, pid)) {
+                RemovePropW(target, sidebar::tabClickProperty);
+                PostMessageW(target, WM_COMMAND, kFileOpenContainingFolderCommand, 0);
+            }
+            return 0;
+        }
         case sidebar::tabCloseMessage:
             CloseDocument(side, reinterpret_cast<HWND>(wp));
             return 0;
@@ -1374,6 +1409,7 @@ void DestroySidebar(HWND host, bool restoreLayout) {
     const auto visibility = GetVisibility(host);
     RemovePropW(host, kVisibilityProperty);
     RemovePropW(host, kPaneSettingsProperty);
+    RemovePropW(host, sidebar::tabClickProperty);
     if (const auto group = RemovePropW(host, kCloseGroupProperty)) ClearCloseGroup(group);
     KillTimer(host, kGroupTimer);
     KillTimer(host, kPreviewTimer);
@@ -1838,6 +1874,14 @@ TOOLINFOW tabTool(HWND owner, HWND button) {
     info.lpszText = LPSTR_TEXTCALLBACKW;
     return info;
 }
+
+LPARAM tabClick(HWND control, LPARAM position) {
+    POINT screen{GET_X_LPARAM(position), GET_Y_LPARAM(position)};
+    ClientToScreen(control, &screen);
+    const auto time = static_cast<DWORD>(GetMessageTime());
+    return static_cast<LPARAM>((static_cast<UINT_PTR>(time) << 32) |
+                              static_cast<DWORD>(MAKELONG(screen.x, screen.y)));
+}
 } // namespace
 
 TabList::~TabList() {
@@ -1861,7 +1905,7 @@ HWND TabList::create(HWND parent, UINT id) {
     window_ = window;
     newButton_ = CreateWindowExW(0, WC_BUTTONW, L"新建空白文档", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                 0, 0, 0, 0, window, nullptr, instance, nullptr);
-    if (!newButton_) {
+    if (!newButton_ || !SetWindowSubclass(newButton_, buttonProcedure, tabSubclass, reinterpret_cast<DWORD_PTR>(this))) {
         DestroyWindow(window);
         return nullptr;
     }
@@ -2185,10 +2229,23 @@ int TabList::index(HWND button) const {
     return i >= 0 && static_cast<std::size_t>(i) < rows_.size() && rows_[i].button == button ? i : -1;
 }
 
-void TabList::activate(int i) const {
+void TabList::activate(int i, LPARAM click) const {
     if (i >= 0 && static_cast<std::size_t>(i) < tabs_.size()) {
-        PostMessageW(GetParent(window_), tabActivateMessage, static_cast<WPARAM>(tabs_[i].key), 0);
+        PostMessageW(GetParent(window_), tabActivateMessage, static_cast<WPARAM>(tabs_[i].key), click);
     }
+}
+
+bool TabList::continueTabClick(LPARAM click) const {
+    const auto host = GetAncestor(window_, GA_ROOT);
+    const auto previous = reinterpret_cast<LPARAM>(RemovePropW(host, tabClickProperty));
+    if (!previous) return false;
+    const DWORD time = static_cast<UINT_PTR>(click) >> 32;
+    const DWORD previousTime = static_cast<UINT_PTR>(previous) >> 32;
+    if (time - previousTime > GetDoubleClickTime() ||
+        std::abs(GET_X_LPARAM(click) - GET_X_LPARAM(previous)) > GetSystemMetrics(SM_CXDOUBLECLK) / 2 ||
+        std::abs(GET_Y_LPARAM(click) - GET_Y_LPARAM(previous)) > GetSystemMetrics(SM_CYDOUBLECLK) / 2) return false;
+    PostMessageW(GetParent(window_), tabOpenFolderMessage, reinterpret_cast<WPARAM>(host), 0);
+    return true;
 }
 
 LRESULT CALLBACK TabList::windowProcedure(HWND window, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
@@ -2209,6 +2266,15 @@ LRESULT CALLBACK TabList::windowProcedure(HWND window, UINT message, WPARAM w, L
 
 LRESULT CALLBACK TabList::buttonProcedure(HWND button, UINT message, WPARAM w, LPARAM l, UINT_PTR id, DWORD_PTR data) {
     const auto self = reinterpret_cast<TabList*>(data);
+    if (message == WM_LBUTTONDOWN) {
+        const auto click = tabClick(button, l);
+        if (self->continueTabClick(click)) return 0;
+        if (button != self->newButton_ && button != self->closeButton_) self->mouseDown_ = click;
+    }
+    if (button == self->newButton_) {
+        if (message == WM_NCDESTROY) RemoveWindowSubclass(button, buttonProcedure, id);
+        return DefSubclassProc(button, message, w, l);
+    }
     if (message == WM_ERASEBKGND) return TRUE;
     if (message == WM_MOUSEMOVE) {
         TRACKMOUSEEVENT track{sizeof(track), TME_LEAVE, button, 0};
@@ -2227,6 +2293,18 @@ LRESULT CALLBACK TabList::buttonProcedure(HWND button, UINT message, WPARAM w, L
         if (message == WM_LBUTTONUP || message == WM_CANCELMODE) self->updateCloseButton();
         return result;
     }
+    if (message == WM_LBUTTONDBLCLK) {
+        const int i = self->index(button);
+        if (i >= 0) PostMessageW(GetParent(self->window_), tabOpenFolderMessage, static_cast<WPARAM>(self->tabs_[i].key), 0);
+        return 0;
+    }
+    if (message == WM_LBUTTONUP) {
+        self->mouseClick_ = std::exchange(self->mouseDown_, 0);
+        const auto result = DefSubclassProc(button, message, w, l);
+        self->mouseClick_ = 0;
+        return result;
+    }
+    if (message == WM_CAPTURECHANGED || message == WM_CANCELMODE) self->mouseDown_ = 0;
     if (message == WM_GETDLGCODE) {
         const auto code = DefSubclassProc(button, message, w, l) | DLGC_WANTARROWS;
         return w == VK_RETURN ? code | DLGC_WANTMESSAGE : code;
@@ -2310,6 +2388,9 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
         }
         break;
     }
+    case WM_LBUTTONDOWN:
+        if (continueTabClick(tabClick(window_, l))) return 0;
+        break;
     case WM_LBUTTONDBLCLK:
         if (GET_Y_LPARAM(l) >= totalHeight_ + newButtonHeight()) {
             PostMessageW(GetParent(window_), tabNewMessage, 0, 0);
@@ -2329,7 +2410,7 @@ LRESULT TabList::message(UINT message, WPARAM w, LPARAM l) {
         }
         const int i = index(button);
         if (i < 0) break;
-        if (HIWORD(w) == BN_CLICKED) activate(i);
+        if (HIWORD(w) == BN_CLICKED) activate(i, mouseClick_);
         if (HIWORD(w) == BN_SETFOCUS) reveal(rows_[i]);
         return 0;
     }
