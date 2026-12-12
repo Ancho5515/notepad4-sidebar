@@ -2,7 +2,7 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.3.0
+// @version         0.3.4
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
 // @license         MIT
@@ -55,6 +55,7 @@
 #include <array>
 #include <atomic>
 #include <cstdlib>
+#include <cstring>
 #include <cstdint>
 #include <cwchar>
 #include <memory>
@@ -76,6 +77,7 @@ constexpr UINT kContentsChanged = WM_APP + 2;
 constexpr unsigned kPrimaryPane = 3;
 constexpr int kDividerThickness = 5;
 constexpr wchar_t kTabClass[] = L"ShellTabWindowClass";
+constexpr wchar_t kNativeHostClass[] = L"DUIViewWndClassName";
 constexpr wchar_t kViewClass[] = L"SHELLDLL_DefView";
 constexpr wchar_t kSurfaceClass[] = L"Ancho.ExplorerMultiPane.Surface.2";
 constexpr wchar_t kHotButton[] = L"Ancho.ExplorerMultiPane.ButtonHot";
@@ -112,6 +114,7 @@ HINSTANCE g_module;
 UINT g_attachMessage;
 UINT g_detachMessage;
 UINT g_refreshMessage;
+UINT g_listaryMessage;
 decltype(&CreateWindowExW) g_createWindowExW;
 
 bool DescendantOrSelf(HWND parent, HWND window) {
@@ -161,12 +164,12 @@ HWND TabForFileSlot(HWND parent) {
     HWND direct = GetParent(parent);
     HWND dui = GetParent(direct);
     HWND tab = GetParent(dui);
-    return HasClass(direct, L"DirectUIHWND") && HasClass(dui, L"DUIViewWndClassName") && HasClass(tab, kTabClass)
+    return HasClass(direct, L"DirectUIHWND") && HasClass(dui, kNativeHostClass) && HasClass(tab, kTabClass)
                ? tab : nullptr;
 }
 
 Slot FindSlot(HWND tab, bool requireFullSize = true) {
-    HWND duiView = FindWindowExW(tab, nullptr, L"DUIViewWndClassName", nullptr);
+    HWND duiView = FindWindowExW(tab, nullptr, kNativeHostClass, nullptr);
     if (!duiView) return {};
     HWND directUI = FindWindowExW(duiView, nullptr, L"DirectUIHWND", nullptr);
     if (!directUI) return {};
@@ -460,6 +463,7 @@ struct Pane {
     std::array<HWND, kPaneCommands.size()> buttons{};
     std::wstring location;
     std::wstring displayAddress;
+    Pidl folder{nullptr, CoTaskMemFree};
     PaneConnection contents;
     ComPtr<IExplorerBrowser> browser;
     ComPtr<NavigationEvents> events;
@@ -473,6 +477,7 @@ struct Pane {
 struct InputHooks {
     HHOOK messages = nullptr;
     HHOOK focus = nullptr;
+    HHOOK listaryReply = nullptr;
     HWINEVENTHOOK parentChange = nullptr;
     unsigned users = 0;
 };
@@ -482,6 +487,7 @@ thread_local InputHooks g_input;
 LRESULT CALLBACK SurfaceProc(HWND, UINT, WPARAM, LPARAM);
 LRESULT CALLBACK MessageHook(int, WPARAM, LPARAM);
 LRESULT CALLBACK FocusHook(int, WPARAM, LPARAM);
+LRESULT CALLBACK ListaryReplyHook(int, WPARAM, LPARAM);
 void CALLBACK ParentChangeHook(HWINEVENTHOOK, DWORD, HWND, LONG, LONG, DWORD, DWORD);
 
 LRESULT CALLBACK IconButtonProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
@@ -514,6 +520,7 @@ bool EnableInputHooks() {
             g_input = {};
             return false;
         }
+        if (g_listaryMessage) g_input.listaryReply = SetWindowsHookExW(WH_CALLWNDPROCRET, ListaryReplyHook, nullptr, thread);
     }
     ++g_input.users;
     return true;
@@ -522,6 +529,7 @@ bool EnableInputHooks() {
 void DisableInputHooks() {
     if (--g_input.users == 0) {
         UnhookWinEvent(g_input.parentChange);
+        if (g_input.listaryReply) UnhookWindowsHookEx(g_input.listaryReply);
         UnhookWindowsHookEx(g_input.messages);
         UnhookWindowsHookEx(g_input.focus);
         g_input = {};
@@ -698,6 +706,11 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
         if (Pane* pane = PaneForControls(target)) MarkActive(pane->Activity());
     }
 
+    PCIDLIST_ABSOLUTE ActiveExtraFolder() const {
+        if (Interrupted() || !geometry_.visible || !active_ || active_ > count_) return nullptr;
+        return panes_[active_ - 1].folder.get();
+    }
+
     bool BoundPrimarySlot(HWND parent, RECT& rect) const {
         if (!parent || !geometry_.visible || Interrupted()) return false;
         rect = geometry_.primaryView;
@@ -706,8 +719,9 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
             OffsetRect(&rect, fileArea_.left, fileArea_.top);
             return !IsRectEmpty(&rect);
         }
+        if (TabForFileSlot(parent) != tab_) return false;
         if (parent != slot_.parent) {
-            if (TabForFileSlot(parent) != tab_ || Density(parent) != dpi_) return false;
+            if (Density(parent) != dpi_) return false;
             RECT bounds{};
             if (!GetClientRect(parent, &bounds)) return false;
             MapWindowPoints(parent, tab_, reinterpret_cast<POINT*>(&bounds), 2);
@@ -724,6 +738,14 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
         if (!WatchNativeSlot({parent, view})) return false;
         Position(view, rect);
         return true;
+    }
+
+    void TrackIncomingView(HWND view) {
+        if (!geometry_.visible || Interrupted() || GetParent(view) != tab_ || view == slot_.view ||
+            GetWindowThreadProcessId(view, nullptr) != GetCurrentThreadId()) return;
+        if (!SetWindowSubclass(view, ViewProc, kSubclassId, reinterpret_cast<DWORD_PTR>(this))) return;
+        if (incomingView_ && incomingView_ != view) RemoveWindowSubclass(incomingView_, ViewProc, kSubclassId);
+        incomingView_ = view;
     }
 
     void RefreshPrimaryChrome() {
@@ -1083,10 +1105,40 @@ private:
             if (newParent) RemoveWindowSubclass(slot.parent, ParentProc, kSubclassId);
             return false;
         }
+        if (slot.view == incomingView_) incomingView_ = nullptr;
         if (newView && slot_.view) RemoveWindowSubclass(slot_.view, ViewProc, kSubclassId);
         if (newParent && slot_.parent) RemoveWindowSubclass(slot_.parent, ParentProc, kSubclassId);
         slot_ = slot;
+        WatchNativeHost(GetParent(GetParent(slot.parent)));
         return true;
+    }
+
+    void WatchNativeHost(HWND host) {
+        if (host == nativeHost_) return;
+        if (HWND previous = std::exchange(nativeHost_, nullptr)) {
+            RemoveWindowSubclass(previous, NativeHostProc, kSubclassId);
+            if (std::exchange(addedClipping_, false) && GetParent(previous) == tab_ &&
+                HasClass(previous, kNativeHostClass)) {
+                const auto style = GetWindowLongPtrW(previous, GWL_STYLE);
+                SetWindowLongPtrW(previous, GWL_STYLE, style & ~static_cast<LONG_PTR>(WS_CLIPSIBLINGS));
+            }
+        }
+        if (!host || GetParent(host) != tab_ || !HasClass(host, kNativeHostClass) ||
+            !SetWindowSubclass(host, NativeHostProc, kSubclassId, reinterpret_cast<DWORD_PTR>(this))) return;
+        nativeHost_ = host;
+        const auto style = GetWindowLongPtrW(host, GWL_STYLE);
+        addedClipping_ = !(style & WS_CLIPSIBLINGS) && SetWindowLongPtrW(host, GWL_STYLE, style | WS_CLIPSIBLINGS);
+        KeepPanesAboveHost();
+    }
+
+    void KeepPanesAboveHost() const {
+        if (!nativeHost_ || !geometry_.visible || Interrupted()) return;
+        HWND last = nullptr;
+        for (HWND child = GetWindow(nativeHost_, GW_HWNDNEXT); child; child = GetWindow(child, GW_HWNDNEXT)) {
+            if (HasClass(child, kSurfaceClass) && (GetWindowLongPtrW(child, GWL_STYLE) & WS_VISIBLE)) last = child;
+        }
+        if (last) SetWindowPos(nativeHost_, last, 0, 0, 0, 0,
+                               SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
     }
 
     void PostDeferredNavigation() {
@@ -1317,6 +1369,7 @@ private:
         pane.itemCount = pane.selectedCount = -2;
         pane.location.clear();
         pane.displayAddress.clear();
+        pane.folder.reset();
         pane.addressBounds = {};
         pane.buttons.fill(nullptr);
         navigationResults_[pane.surface.index] = 0;
@@ -1370,6 +1423,7 @@ private:
         const Slot previous = std::exchange(slot_, {});
         geometry_ = {};
         fileArea_ = {};
+        if (incomingView_) RemoveWindowSubclass(std::exchange(incomingView_, nullptr), ViewProc, kSubclassId);
         if (previous.view) RemoveWindowSubclass(previous.view, ViewProc, kSubclassId);
         if (previous.parent) RemoveWindowSubclass(previous.parent, ParentProc, kSubclassId);
         if (std::exchange(hooks_, false)) DisableInputHooks();
@@ -1391,6 +1445,7 @@ private:
         for (Surface* surface : {&bar_, &xDivider_, &yDivider_}) {
             if (surface->window) DestroyWindow(surface->window);
         }
+        WatchNativeHost(nullptr);
         layoutButtons_.fill(nullptr);
         active_ = 0;
         if (font_) DeleteObject(std::exchange(font_, nullptr));
@@ -1484,9 +1539,11 @@ private:
 
     void Arrange() {
         if (!slot_.view || !slot_.parent || count_ == 0 || Interrupted()) return;
-        if (GetParent(slot_.view) != slot_.parent) return;
+        // 导航时旧容器可能带着列表一起移出标签，新容器的初始尺寸也可能为零。
+        // 这两个阶段都沿用上次的分栏位置，等待标签内的有效文件区。
+        if (GetParent(slot_.view) != slot_.parent || TabForFileSlot(slot_.parent) != tab_) return;
         RECT rect{};
-        if (!GetClientRect(slot_.parent, &rect)) return;
+        if (!GetClientRect(slot_.parent, &rect) || IsRectEmpty(&rect)) return;
         RECT fileArea = rect;
         MapWindowPoints(slot_.parent, tab_, reinterpret_cast<POINT*>(&fileArea), 2);
         const int previousDpi = dpi_;
@@ -1658,6 +1715,7 @@ private:
             ComPtr<IFolderView2> folder;
             if (view && SUCCEEDED(view.As(&folder))) folder->SetViewModeAndIconSize(pane.mode, pane.iconSize);
         }
+        if (!pane.IsPrimary() && !Interrupted()) pane.folder = std::move(pidl);
         ObserveView(pane, view.Get());
         UpdatePaneStatus(pane, view.Get());
         if (!success) {
@@ -1842,6 +1900,22 @@ private:
         return result;
     }
 
+    static LRESULT CALLBACK NativeHostProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+        auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(window, NativeHostProc, kSubclassId);
+            self->nativeHost_ = nullptr;
+            self->addedClipping_ = false;
+        } else if (msg == WM_WINDOWPOSCHANGED && !(reinterpret_cast<WINDOWPOS*>(lp)->flags & SWP_NOZORDER)) {
+            self->KeepPanesAboveHost();
+        }
+        auto result = DefSubclassProc(window, msg, wp, lp);
+        if (msg == WM_WINDOWPOSCHANGING && window == self->nativeHost_ && self->geometry_.visible && !self->Interrupted()) {
+            reinterpret_cast<WINDOWPOS*>(lp)->flags |= SWP_NOZORDER;
+        }
+        return result;
+    }
+
     static LRESULT CALLBACK ParentProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
         auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
         if (self->dragWindow_) {
@@ -1874,22 +1948,30 @@ private:
         auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
         if (msg == WM_NCDESTROY) {
             RemoveWindowSubclass(window, ViewProc, kSubclassId);
+            if (self->incomingView_ == window) self->incomingView_ = nullptr;
             if (self->slot_.view == window) {
                 self->slot_.view = nullptr;
                 if (g_running && !self->detached_) PostMessageW(self->tab_, g_refreshMessage, 0, 0);
             }
         }
         auto result = DefSubclassProc(window, msg, wp, lp);
-        if (msg == WM_WINDOWPOSCHANGING && window == self->slot_.view && GetParent(window) == self->slot_.parent &&
-            !self->Interrupted() && self->geometry_.visible) {
+        if ((msg == WM_WINDOWPOSCHANGING || msg == WM_WINDOWPOSCHANGED) &&
+            (window == self->slot_.view || window == self->incomingView_)) {
             auto& pos = *reinterpret_cast<WINDOWPOS*>(lp);
-            if ((pos.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
-                const RECT& rect = self->geometry_.primaryView;
-                pos.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
-                pos.x = rect.left;
-                pos.y = rect.top;
-                pos.cx = rect.right - rect.left;
-                pos.cy = rect.bottom - rect.top;
+            HWND parent = GetParent(window);
+            RECT rect{};
+            if ((pos.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE) && parent != self->tab_ &&
+                self->BoundPrimarySlot(parent, rect)) {
+                if (msg == WM_WINDOWPOSCHANGING) {
+                    pos.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
+                    pos.x = rect.left;
+                    pos.y = rect.top;
+                    pos.cx = rect.right - rect.left;
+                    pos.cy = rect.bottom - rect.top;
+                } else if ((!(pos.flags & SWP_NOMOVE) && (pos.x != rect.left || pos.y != rect.top)) ||
+                           (!(pos.flags & SWP_NOSIZE) && (pos.cx != rect.right - rect.left || pos.cy != rect.bottom - rect.top))) {
+                    Position(window, rect);
+                }
             }
         }
         return result;
@@ -1897,6 +1979,9 @@ private:
 
     const HWND tab_;
     Slot slot_{};
+    HWND incomingView_ = nullptr;
+    HWND nativeHost_ = nullptr;
+    bool addedClipping_ = false;
     ComPtr<IShellBrowser> primaryBrowser_;
     ComPtr<IServiceProvider> primaryServices_;
     PaneConnection primaryNavigation_;
@@ -1988,6 +2073,37 @@ LRESULT CALLBACK FocusHook(int code, WPARAM wp, LPARAM lp) {
         if (auto workspace = WorkspaceForWindow(focused)) workspace->UpdateActivity(focused);
     }
     return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+LRESULT CALLBACK ListaryReplyHook(int code, WPARAM wp, LPARAM lp) {
+    const auto result = CallNextHookEx(nullptr, code, wp, lp);
+    if (code != HC_ACTION || !g_running) return result;
+    const auto& reply = *reinterpret_cast<const CWPRETSTRUCT*>(lp);
+    // Listary 6 GetFolderPidl. Only replace a reply accepted by Listary's native Explorer integration.
+    constexpr WPARAM getFolder = 0x8131;
+    constexpr LRESULT folderReady = 0x1276;
+    if (reply.message != g_listaryMessage || reply.wParam != getFolder || reply.lParam ||
+        reply.lResult != folderReady) return result;
+    // Windows 11 上 Listary 直接查询 ShellTabWindowClass。仅框架查询需要查找前台标签。
+    if (!HasClass(reply.hwnd, kTabClass) && !IsExplorerFrame(reply.hwnd)) return result;
+    auto workspace = WorkspaceForWindow(reply.hwnd);
+    if (!workspace) return result;
+    const auto folder = workspace->ActiveExtraFolder();
+    if (!folder) return result;
+
+    constexpr size_t folderOffset = 36;
+    constexpr size_t folderCapacity = 65536;
+    const UINT size = ILGetSize(folder);
+    if (!size || size > folderCapacity) return result;
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_WRITE, FALSE, L"ListaryX_MainSharedMemory");
+    if (!mapping) return result;
+    auto* bytes = static_cast<BYTE*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, folderOffset + folderCapacity));
+    if (bytes) {
+        std::memcpy(bytes + folderOffset, folder, size);
+        UnmapViewOfFile(bytes);
+    }
+    CloseHandle(mapping);
+    return result;
 }
 
 void CALLBACK ParentChangeHook(HWINEVENTHOOK, DWORD, HWND window, LONG object, LONG child, DWORD, DWORD) {
@@ -2128,7 +2244,9 @@ HWND WINAPI CreateWindowHook(DWORD exStyle, LPCWSTR className, LPCWSTR title, DW
         AttachFrame(window);
     }
     if (nativeView || ((style & WS_CHILD) && atom && HasClass(window, kViewClass))) {
-        if (HWND tab = TabForFileSlot(parent)) {
+        if (g_input.users && HasClass(parent, kTabClass)) {
+            if (auto workspace = Workspace::Get(parent)) workspace->TrackIncomingView(window);
+        } else if (HWND tab = TabForFileSlot(parent)) {
             if (auto workspace = Workspace::Get(tab)) {
                 workspace->AdoptPrimaryView(parent, window);
                 PostMessageW(tab, g_refreshMessage, 0, 0);
@@ -2166,6 +2284,7 @@ BOOL Wh_ModInit() {
     g_attachMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Attach.2");
     g_detachMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Detach.2");
     g_refreshMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Refresh.2");
+    g_listaryMessage = RegisterWindowMessageW(L"WM_LISTARY_SENDMESSAGE");
     g_startupLayout = static_cast<unsigned>(std::clamp(Wh_GetIntSetting(L"startupLayout"), 0, 4));
     g_rememberWorkspace = Wh_GetIntSetting(L"rememberWorkspace") != 0;
     if (!g_attachMessage || !g_detachMessage || !g_refreshMessage) return FALSE;
