@@ -2,7 +2,7 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.2.1
+// @version         0.2.3
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
 // @license         MIT
@@ -10,6 +10,16 @@
 // @architecture    amd64
 // @compilerOptions -lcomctl32 -lole32 -loleaut32 -lshell32 -luuid -lgdi32 -ladvapi32 -luxtheme
 // ==/WindhawkMod==
+
+// ==WindhawkModReadme==
+/*
+# 资源管理器多窗格
+
+在资源管理器中按 `Alt+空格`，选择「多窗格」及所需布局。分栏后，可使用文件区上方的图标切换布局，拖动分隔线调整大小。图标悬停显示名称。
+
+附加窗格有独立路径、导航和文件操作。原生地址栏、导航树和命令栏对应主窗格。需要在主窗格打开附加窗格的当前目录时，可使用附加窗格的文件夹图标。
+*/
+// ==/WindhawkModReadme==
 
 // ==WindhawkModSettings==
 // - startupLayout: 0
@@ -47,7 +57,6 @@
 #include <string>
 #include <string_view>
 #include <utility>
-#include <vector>
 
 namespace {
 
@@ -97,8 +106,6 @@ UINT g_attachMessage;
 UINT g_detachMessage;
 UINT g_refreshMessage;
 decltype(&CreateWindowExW) g_createWindowExW;
-SRWLOCK g_tabsLock = SRWLOCK_INIT;
-std::vector<HWND> g_tabs;
 
 bool DescendantOrSelf(HWND parent, HWND window) {
     return parent && window && (parent == window || IsChild(parent, window));
@@ -128,15 +135,13 @@ bool IsExplorerFrame(HWND window) {
            HasClass(window, L"CabinetWClass");
 }
 
-HWND VisibleTab(HWND frame) {
-    HWND active = nullptr;
+HWND FrontTab(HWND frame) {
+    // Explorer keeps inactive tabs visible behind the selected tab on some builds.
     for (HWND tab = nullptr; (tab = FindWindowExW(frame, tab, kTabClass, nullptr));) {
-        if (GetWindowLongPtrW(tab, GWL_STYLE) & WS_VISIBLE) {
-            if (active) return nullptr;
-            active = tab;
-        }
+        if (GetWindowThreadProcessId(tab, nullptr) == GetCurrentThreadId() &&
+            (GetWindowLongPtrW(tab, GWL_STYLE) & WS_VISIBLE)) return tab;
     }
-    return active;
+    return nullptr;
 }
 
 struct Slot {
@@ -144,7 +149,7 @@ struct Slot {
     HWND view = nullptr;
 };
 
-Slot FindSlot(HWND tab) {
+Slot FindSlot(HWND tab, bool requireFullSize = true) {
     HWND duiView = FindWindowExW(tab, nullptr, L"DUIViewWndClassName", nullptr);
     if (!duiView) return {};
     HWND directUI = FindWindowExW(duiView, nullptr, L"DirectUIHWND", nullptr);
@@ -157,7 +162,7 @@ Slot FindSlot(HWND tab) {
         GetWindowRect(view, &bounds);
         MapWindowPoints(HWND_DESKTOP, sink, reinterpret_cast<POINT*>(&bounds), 2);
         GetClientRect(sink, &client);
-        if (slot.view || IsRectEmpty(&client) || !EqualRect(&bounds, &client) ||
+        if (slot.view || IsRectEmpty(&client) || (requireFullSize && !EqualRect(&bounds, &client)) ||
             GetWindowThreadProcessId(view, nullptr) != GetCurrentThreadId() ||
             GetWindowThreadProcessId(sink, nullptr) != GetCurrentThreadId()) return {};
         slot = {sink, view};
@@ -351,6 +356,8 @@ struct Pane {
     DWORD cookie = 0;
     bool advised = false;
     bool initialized = false;
+    FOLDERVIEWMODE mode = FVM_DETAILS;
+    int iconSize = 16;
 };
 
 struct InputHooks {
@@ -470,21 +477,6 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
     static std::shared_ptr<Workspace> Create(HWND tab) {
         auto workspace = std::make_shared<Workspace>(tab);
         if (!SetWindowSubclass(tab, TabProc, kSubclassId, reinterpret_cast<DWORD_PTR>(workspace.get()))) return {};
-        bool registered = false;
-        AcquireSRWLockExclusive(&g_tabsLock);
-        if (g_running) {
-            try {
-                g_tabs.push_back(tab);
-                registered = true;
-            } catch (const std::bad_alloc&) {
-                registered = false;
-            }
-        }
-        ReleaseSRWLockExclusive(&g_tabsLock);
-        if (!registered) {
-            RemoveWindowSubclass(tab, TabProc, kSubclassId);
-            return {};
-        }
         workspace->owner_ = workspace;
         return workspace;
     }
@@ -496,34 +488,41 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
         if (startup && loaded_) return;
         if (!startup && requested == Layout::Single) {
             saved_.mode = Layout::Single;
+            customized_ = true;
             SaveWorkspace(primary_, saved_);
             ClearSurface(true);
             return;
         }
         Operation operation(*this);
-        const Slot slot = slot_.view ? slot_ : FindSlot(tab_);
+        const Slot slot = slot_.view ? slot_ : FindSlot(tab_, !slot_.parent);
         if (!slot.view) return;
 
         Pidl initial(nullptr, CoTaskMemFree);
-        if (!loaded_ || !slot_.parent || ExtraCount(requested) > ExtraCount(saved_.mode)) {
+        if (!loaded_ || primary_.empty() || !slot_.parent || ExtraCount(requested) > count_) {
             initial = PrimaryFolder(tab_, slot.view);
             if (Interrupted()) return;
         }
         if (!loaded_) {
-            primary_ = ParsingName(initial.get());
+            auto path = ParsingName(initial.get());
+            if (Interrupted()) return;
+            if (startup && path.empty()) return;
+            primary_ = std::move(path);
             loaded_ = true;
             if (g_rememberWorkspace || (startup && g_startupLayout == 4)) saved_ = ReadWorkspace(primary_);
             if (startup && g_startupLayout == 4) requested = saved_.mode;
             saved_.mode = Layout::Single;
+        } else if (primary_.empty() && initial) {
+            primary_ = ParsingName(initial.get());
         }
         if (requested == Layout::Single) return;
         Apply(requested, slot, initial.get());
+        if (!startup && saved_.mode == requested && slot_.view) customized_ = true;
     }
 
     void Refresh() {
         if (busy_ || detached_ || !g_running || saved_.mode == Layout::Single) return;
         if (slot_.view) return;
-        const Slot slot = FindSlot(tab_);
+        const Slot slot = FindSlot(tab_, !slot_.parent);
         if (!slot.view) {
             ClearSurface(false);
             return;
@@ -531,16 +530,36 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
         Operation operation(*this);
         auto folder = PrimaryFolder(tab_, slot.view);
         if (Interrupted()) return;
-        primary_ = ParsingName(folder.get());
+        if (!customized_ && g_startupLayout == 4) {
+            // A new frame may register Home before it reaches the requested path.
+            // Recheck a startup workspace when the original Shell view changes.
+            if (!folder) return;
+            auto primary = ParsingName(folder.get());
+            if (Interrupted()) return;
+            if (primary != primary_) {
+                primary_ = std::move(primary);
+                saved_ = ReadWorkspace(primary_);
+                if (saved_.mode == Layout::Single) {
+                    ReleaseSurface(false);
+                    return;
+                }
+            }
+        }
         Apply(saved_.mode, slot, folder.get());
+    }
+
+    void RestoreOnNavigation() {
+        if (!customized_ && g_startupLayout == 4 && saved_.mode == Layout::Single) loaded_ = false;
+        if (!loaded_ && g_startupLayout) {
+            auto mode = g_startupLayout == 4 ? Layout::Single : static_cast<Layout>(g_startupLayout);
+            SetMode(mode, true);
+        }
+        else Refresh();
     }
 
     bool Detach(bool restore) {
         detached_ = true;
         RemoveWindowSubclass(tab_, TabProc, kSubclassId);
-        AcquireSRWLockExclusive(&g_tabsLock);
-        std::erase(g_tabs, tab_);
-        ReleaseSRWLockExclusive(&g_tabsLock);
         ClearSurface(restore);
         if (busy_) return false;
         owner_.reset();
@@ -576,7 +595,8 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
                     InvalidateRect(surface.window, nullptr, FALSE);
                     return 0;
                 }
-                if (!g_running || HIWORD(wp) != BN_CLICKED || !lp || busy_ || detached_) break;
+                if (!g_running || HIWORD(wp) != BN_CLICKED || !lp || busy_ || detached_ ||
+                    FrontTab(GetAncestor(tab_, GA_ROOT)) != tab_) break;
                 if (surface.kind == SurfaceKind::Bar && LOWORD(wp) >= kLayoutButton &&
                     LOWORD(wp) < kLayoutButton + kLayoutNames.size()) {
                     SetMode(static_cast<Layout>(LOWORD(wp) - kLayoutButton));
@@ -621,7 +641,7 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
                         line.top = (area.bottom + area.top) / 2;
                         line.bottom = line.top + 1;
                     }
-                    FillRect(dc, &line, GetCapture() == surface.window ? GetSysColorBrush(COLOR_HIGHLIGHT) :
+                    FillRect(dc, &line, dragWindow_ == surface.window ? GetSysColorBrush(COLOR_HIGHLIGHT) :
                              dark_ ? DividerBrush(dc) : GetSysColorBrush(COLOR_3DSHADOW));
                 }
                 if (surface.kind == SurfaceKind::Pane && !IsRectEmpty(&panes_[surface.index].addressBounds)) {
@@ -659,26 +679,20 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
                 break;
             case WM_LBUTTONDOWN:
                 if (IsDivider(surface.kind) && slot_.parent && geometry_.visible) {
-                    SetCapture(surface.window);
-                    InvalidateRect(surface.window, nullptr, FALSE);
+                    BeginDrag(surface);
                     return 0;
                 }
                 break;
             case WM_MOUSEMOVE:
-                if (IsDivider(surface.kind) && GetCapture() == surface.window && !busy_) {
-                    DragDivider(surface, lp);
+                if (dragWindow_ == surface.window && GetCapture() == slot_.parent && !busy_) {
+                    // A window-scoped message sender can still address the divider directly.
+                    MoveDivider({dragOrigin_.x + GET_X_LPARAM(lp), dragOrigin_.y + GET_Y_LPARAM(lp)});
                     return 0;
                 }
                 break;
             case WM_LBUTTONUP:
             case WM_CANCELMODE:
-                if (IsDivider(surface.kind) && GetCapture() == surface.window) ReleaseCapture();
-                break;
-            case WM_CAPTURECHANGED:
-                if (IsDivider(surface.kind)) {
-                    InvalidateRect(surface.window, nullptr, FALSE);
-                    SaveWorkspace(primary_, saved_);
-                }
+                if (dragWindow_ == surface.window && GetCapture() == slot_.parent) ReleaseCapture();
                 break;
         }
         return DefWindowProcW(surface.window, msg, wp, lp);
@@ -874,7 +888,7 @@ private:
         if (FAILED(hr) || Interrupted()) return false;
         hr = pane.browser->SetOptions(EBO_NOBORDER | EBO_NOPERSISTVIEWSTATE);
         const RECT first{0, 0, 1, 1};
-        const FOLDERSETTINGS settings{FVM_DETAILS, FWF_AUTOARRANGE};
+        const FOLDERSETTINGS settings{static_cast<UINT>(pane.mode), FWF_AUTOARRANGE};
         if (SUCCEEDED(hr) && !Interrupted()) {
             hr = pane.browser->Initialize(pane.surface.window, &first, &settings);
             pane.initialized = SUCCEEDED(hr);
@@ -965,6 +979,8 @@ private:
     }
 
     void ReleaseSurface(bool restore) {
+        if (dragWindow_ && GetCapture() == slot_.parent) ReleaseCapture();
+        dragWindow_ = nullptr;
         const Slot previous = std::exchange(slot_, {});
         geometry_ = {};
         if (previous.view) RemoveWindowSubclass(previous.view, ViewProc, kSubclassId);
@@ -1096,6 +1112,7 @@ private:
             int x = inset;
             for (HWND button : layoutButtons_) {
                 Position(button, {x, inset, x + width, inset + height});
+                InvalidateRect(button, nullptr, FALSE);
                 x += width + Scale(2, dpi_);
             }
             Position(activeLabel_, {x + inset, inset, std::max<LONG>(x + inset, rect.right - inset), inset + height});
@@ -1127,17 +1144,33 @@ private:
         }
     }
 
-    void DragDivider(const Surface& surface, LPARAM lp) {
-        POINT pointer{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-        MapWindowPoints(surface.window, slot_.parent, &pointer, 1);
+    void BeginDrag(const Surface& surface) {
+        dragWindow_ = surface.window;
+        dragKind_ = surface.kind;
+        dragOrigin_ = {};
+        MapWindowPoints(surface.window, slot_.parent, &dragOrigin_, 1);
+        // Capture belongs to the stationary parent so input stays in one coordinate system.
+        SetCapture(slot_.parent);
+        if (GetCapture() != slot_.parent) dragWindow_ = nullptr;
+        InvalidateRect(surface.window, nullptr, FALSE);
+    }
+
+    void EndDrag() {
+        if (!dragWindow_) return;
+        InvalidateRect(std::exchange(dragWindow_, nullptr), nullptr, FALSE);
+        customized_ = true;
+        SaveWorkspace(primary_, saved_);
+    }
+
+    void MoveDivider(POINT pointer) {
         RECT area{};
         GetClientRect(slot_.parent, &area);
         const int gap = Scale(6, dpi_);
-        if (surface.kind == SurfaceKind::DividerX && area.right > gap) {
+        if (dragKind_ == SurfaceKind::DividerX && area.right > gap) {
             saved_.horizontal = std::clamp(MulDiv(pointer.x - gap / 2, 1000, area.right - gap), 1, 999);
         }
         const int top = geometry_.bar.bottom;
-        if (surface.kind == SurfaceKind::DividerY && area.bottom > top + gap) {
+        if (dragKind_ == SurfaceKind::DividerY && area.bottom > top + gap) {
             saved_.vertical = std::clamp(MulDiv(pointer.y - top - gap / 2, 1000, area.bottom - top - gap), 1, 999);
         }
         ArrangeFromMessage();
@@ -1161,6 +1194,10 @@ private:
                 savedPath = std::move(path);
                 SaveWorkspace(primary_, saved_);
             }
+        }
+        if (success && pane.mode == FVM_ICON && pane.iconSize >= 64 && !Interrupted()) {
+            ComPtr<IFolderView2> folder;
+            if (view && SUCCEEDED(view.As(&folder))) folder->SetViewModeAndIconSize(pane.mode, pane.iconSize);
         }
         if (!success) {
             EnableWindow(pane.buttons[kRefresh - kBack], view != nullptr);
@@ -1197,7 +1234,7 @@ private:
             case kOpenInPrimary: {
                 auto folder = FolderOfView(CurrentView(pane).Get());
                 auto primary = FindPrimaryBrowser(tab_);
-                if (primary && folder && !Interrupted() && VisibleTab(GetAncestor(tab_, GA_ROOT)) == tab_) {
+                if (primary && folder && !Interrupted() && FrontTab(GetAncestor(tab_, GA_ROOT)) == tab_) {
                     result = primary->BrowseObject(folder.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER);
                 }
                 break;
@@ -1218,7 +1255,13 @@ private:
                 auto view = CurrentView(pane);
                 if (view && SUCCEEDED(view.As(&folder)) && SUCCEEDED(folder->GetViewModeAndIconSize(&mode, &size))) {
                     const bool thumbnails = mode == FVM_ICON && size >= 64;
-                    result = folder->SetViewModeAndIconSize(thumbnails ? FVM_DETAILS : FVM_ICON, thumbnails ? 16 : 96);
+                    const auto next = thumbnails ? FVM_DETAILS : FVM_ICON;
+                    const int pixels = thumbnails ? 16 : 96;
+                    result = folder->SetViewModeAndIconSize(next, pixels);
+                    if (SUCCEEDED(result)) {
+                        pane.mode = next;
+                        pane.iconSize = pixels;
+                    }
                 }
                 break;
             }
@@ -1314,7 +1357,7 @@ private:
             if (msg == g_detachMessage) return cleaned ? 1 : -1;
         }
         if (msg == g_refreshMessage) {
-            self->Refresh();
+            self->RestoreOnNavigation();
             return 0;
         }
         auto result = DefSubclassProc(window, msg, wp, lp);
@@ -1327,6 +1370,17 @@ private:
 
     static LRESULT CALLBACK ParentProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
         auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
+        if (self->dragWindow_) {
+            if (msg == WM_MOUSEMOVE && !self->busy_ && GetCapture() == window) {
+                self->MoveDivider({GET_X_LPARAM(lp), GET_Y_LPARAM(lp)});
+                return 0;
+            }
+            if (msg == WM_CAPTURECHANGED) self->EndDrag();
+            if ((msg == WM_LBUTTONUP || msg == WM_CANCELMODE) && GetCapture() == window) {
+                ReleaseCapture();
+                return 0;
+            }
+        }
         if (msg == WM_DESTROY) {
             self->ClearSurface(false);
             if (g_running && !self->detached_) PostMessageW(self->tab_, g_refreshMessage, 0, 0);
@@ -1372,6 +1426,9 @@ private:
     std::array<int, 3> navigationResults_{};
     HWND activeLabel_ = nullptr;
     HWND tooltip_ = nullptr;
+    HWND dragWindow_ = nullptr;
+    POINT dragOrigin_{};
+    SurfaceKind dragKind_ = SurfaceKind::DividerX;
     HFONT font_ = nullptr;
     HFONT icons_ = nullptr;
     HBRUSH darkBackground_ = nullptr;
@@ -1383,6 +1440,7 @@ private:
     bool dark_ = false;
     bool highContrast_ = false;
     bool loaded_ = false;
+    bool customized_ = false;
     bool ole_ = false;
     bool hooks_ = false;
     bool busy_ = false;
@@ -1411,7 +1469,7 @@ LRESULT CALLBACK SurfaceProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
 std::shared_ptr<Workspace> WorkspaceForWindow(HWND window) {
     for (HWND child = window; child; child = GetAncestor(child, GA_PARENT)) {
         if (HasClass(child, kTabClass)) return Workspace::Get(child);
-        if (HasClass(child, L"CabinetWClass")) return Workspace::Get(VisibleTab(child));
+        if (HasClass(child, L"CabinetWClass")) return Workspace::Get(FrontTab(child));
     }
     return {};
 }
@@ -1442,19 +1500,24 @@ UINT ModeCommand(unsigned mode) { return kMenuFirst + 0x10 * mode; }
 
 LRESULT CALLBACK FrameProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
     if (msg == WM_NCDESTROY || msg == g_detachMessage || !g_running) {
+        bool clean = true;
+        for (HWND tab = nullptr; (tab = FindWindowExW(window, tab, kTabClass, nullptr));) {
+            if (auto workspace = Workspace::Get(tab)) clean = workspace->Detach(msg != WM_NCDESTROY) && clean;
+        }
+        if (!clean && msg != WM_NCDESTROY) KeepModuleMapped();
         if (msg != WM_NCDESTROY) {
             if (HMENU menu = GetSystemMenu(window, FALSE)) DeleteMenu(menu, kMenuRoot, MF_BYCOMMAND);
         }
         RemoveWindowSubclass(window, FrameProc, kSubclassId);
         if (msg == g_detachMessage) return 1;
     } else if (msg == WM_INITMENUPOPUP && reinterpret_cast<HMENU>(wp) == reinterpret_cast<HMENU>(data)) {
-        auto workspace = Workspace::Get(VisibleTab(window));
+        auto workspace = Workspace::Get(FrontTab(window));
         const auto mode = workspace ? workspace->Mode() : Layout::Single;
         CheckMenuRadioItem(reinterpret_cast<HMENU>(data), ModeCommand(0), ModeCommand(3),
                            ModeCommand(static_cast<unsigned>(mode)), MF_BYCOMMAND);
     } else if (msg == g_refreshMessage) {
-        if (HWND tab = VisibleTab(window)) {
-            if (auto workspace = Workspace::Get(tab)) workspace->Refresh();
+        if (HWND tab = FrontTab(window)) {
+            if (auto workspace = Workspace::Get(tab)) workspace->RestoreOnNavigation();
             else if (g_startupLayout && !IsIconic(window) && FindSlot(tab).view) {
                 if (auto created = Workspace::Create(tab)) {
                     auto mode = g_startupLayout == 4 ? Layout::Single : static_cast<Layout>(g_startupLayout);
@@ -1465,7 +1528,7 @@ LRESULT CALLBACK FrameProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
         return 0;
     } else if ((msg == WM_SYSCOMMAND || (msg == WM_COMMAND && !lp && !HIWORD(wp))) &&
                wp >= ModeCommand(0) && wp <= ModeCommand(3) && (wp - ModeCommand(0)) % 0x10 == 0) {
-        if (HWND tab = VisibleTab(window)) {
+        if (HWND tab = FrontTab(window)) {
             const auto mode = static_cast<Layout>((wp - ModeCommand(0)) / 0x10);
             auto workspace = Workspace::Get(tab);
             if (!workspace && mode != Layout::Single && FindSlot(tab).view) workspace = Workspace::Create(tab);
@@ -1604,18 +1667,6 @@ void Wh_ModAfterInit() {
 
 void Wh_ModBeforeUninit() {
     g_running = false;
-    std::vector<HWND> tabs;
-    AcquireSRWLockExclusive(&g_tabsLock);
-    tabs.swap(g_tabs);
-    ReleaseSRWLockExclusive(&g_tabsLock);
-    for (HWND tab : tabs) {
-        DWORD_PTR result = 0;
-        if ((!SendMessageTimeoutW(tab, g_detachMessage, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &result) ||
-             result == static_cast<DWORD_PTR>(-1)) && IsWindow(tab)) {
-            KeepModuleMapped();
-            PostMessageW(tab, g_detachMessage, 0, 0);
-        }
-    }
     EnumWindows(DetachExisting, 0);
 }
 
