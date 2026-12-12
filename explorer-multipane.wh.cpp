@@ -2,7 +2,7 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.2.3
+// @version         0.2.4
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
 // @license         MIT
@@ -51,6 +51,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdlib>
 #include <cstdint>
 #include <cwchar>
 #include <memory>
@@ -172,7 +173,7 @@ Slot FindSlot(HWND tab, bool requireFullSize = true) {
 
 using Pidl = std::unique_ptr<ITEMIDLIST, decltype(&CoTaskMemFree)>;
 
-ComPtr<IShellBrowser> FindPrimaryBrowser(HWND tab) {
+ComPtr<IShellBrowser> FindPrimaryBrowser(HWND tab, ComPtr<IServiceProvider>* provider = nullptr) {
     HWND frame = GetAncestor(tab, GA_ROOT);
     ComPtr<IShellWindows> windows;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
@@ -195,6 +196,7 @@ ComPtr<IShellBrowser> FindPrimaryBrowser(HWND tab) {
         if (FAILED(item.As(&services)) ||
             FAILED(services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.GetAddressOf()))) ||
             FAILED(browser->GetWindow(&tabWindow)) || tabWindow != tab) continue;
+        if (provider) *provider = std::move(services);
         return browser;
     }
     return {};
@@ -568,11 +570,38 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
 
     void UpdateFocus(HWND focused) {
         if (detached_ || !geometry_.visible) return;
-        unsigned active = 0;
-        for (const Pane& pane : panes_) {
-            if (DescendantOrSelf(pane.surface.window, focused)) active = pane.surface.index + 1;
+        if (DescendantOrSelf(slot_.view, focused)) {
+            MarkActive(0);
+            return;
         }
-        MarkActive(active);
+        for (const Pane& pane : panes_) {
+            if (DescendantOrSelf(pane.surface.window, focused)) {
+                MarkActive(pane.surface.index + 1);
+                return;
+            }
+        }
+    }
+
+    bool BoundPrimarySlot(HWND parent, RECT& rect) const {
+        if (!parent || parent != slot_.parent || !geometry_.visible || Interrupted()) return false;
+        rect = geometry_.cells[0];
+        return !IsRectEmpty(&rect);
+    }
+
+    bool AdoptPrimaryView(HWND parent, HWND view) {
+        RECT rect{};
+        if (!BoundPrimarySlot(parent, rect) || GetParent(view) != parent ||
+            GetWindowThreadProcessId(view, nullptr) != GetCurrentThreadId()) return false;
+        if (!WatchPrimaryView(view)) return false;
+        Position(view, rect);
+        return true;
+    }
+
+    void RefreshNavigationTree() {
+        if (!treeWindow_ && slot_.parent && count_ && !busy_ && !Interrupted()) {
+            Operation operation(*this);
+            AttachNavigationTree();
+        }
     }
 
     bool Translate(MSG& msg) {
@@ -699,6 +728,12 @@ struct Workspace : std::enable_shared_from_this<Workspace> {
     }
 
 private:
+    struct TreePress {
+        HTREEITEM item = nullptr;
+        unsigned pane = 0;
+        POINT point{};
+    };
+
     class Operation {
     public:
         explicit Operation(Workspace& workspace) : workspace_(workspace) { workspace_.busy_ = true; }
@@ -717,6 +752,128 @@ private:
     };
 
     bool Interrupted() const { return detached_ || clearRequested_ || !g_running; }
+
+    void AttachNavigationTree() {
+        if (treeWindow_ || Interrupted()) return;
+        ComPtr<IServiceProvider> provider;
+        auto browser = FindPrimaryBrowser(tab_, &provider);
+        ComPtr<INameSpaceTreeControl> tree;
+        ComPtr<IOleWindow> treeSite;
+        HWND host = nullptr;
+        if (!provider || Interrupted() ||
+            FAILED(provider->QueryService(SID_SNavigationPane, IID_PPV_ARGS(tree.GetAddressOf()))) || !tree) return;
+        if (FAILED(tree.As(&treeSite)) || FAILED(treeSite->GetWindow(&host)) || !host) {
+            if (!browser || FAILED(browser->GetControlWindow(FCW_TREE, &host))) return;
+        }
+        if (Interrupted() || !IsChild(tab_, host) || !HasClass(host, L"NamespaceTreeControl")) return;
+        HWND window = FindWindowExW(host, nullptr, WC_TREEVIEWW, nullptr);
+        if (!window || GetWindowThreadProcessId(window, nullptr) != GetCurrentThreadId() ||
+            !SetWindowSubclass(window, NavigationTreeProc, kSubclassId, reinterpret_cast<DWORD_PTR>(this))) return;
+        treeWindow_ = window;
+        treeHost_ = host;
+        navigationTree_ = std::move(tree);
+    }
+
+    void DetachNavigationTree() {
+        HWND window = std::exchange(treeWindow_, nullptr);
+        treeHost_ = nullptr;
+        treePress_ = {};
+        if (window) {
+            RemoveWindowSubclass(window, NavigationTreeProc, kSubclassId);
+            if (GetCapture() == window) ReleaseCapture();
+        }
+        navigationTree_.Reset();
+    }
+
+    static HTREEITEM TreeItemAt(HWND window, POINT point) {
+        TVHITTESTINFO hit{};
+        hit.pt = point;
+        TreeView_HitTest(window, &hit);
+        constexpr UINT itemArea = TVHT_ONITEMICON | TVHT_ONITEMLABEL | TVHT_ONITEMRIGHT;
+        return (hit.flags & itemArea) && !(hit.flags & TVHT_ONITEMBUTTON) ? hit.hItem : nullptr;
+    }
+
+    bool BeginTreePress(HWND window, WPARAM keys, POINT point) {
+        if (!active_ || active_ > count_ || !navigationTree_ || !geometry_.visible || busy_ || Interrupted() ||
+            (keys & (MK_CONTROL | MK_SHIFT | MK_RBUTTON | MK_MBUTTON)) || (GetKeyState(VK_MENU) & 0x8000) ||
+            FrontTab(GetAncestor(tab_, GA_ROOT)) != tab_) return false;
+        HTREEITEM item = TreeItemAt(window, point);
+        if (!item) return false;
+        treePress_ = {item, active_, point};
+        SetCapture(window);
+        if (GetCapture() == window) return true;
+        treePress_ = {};
+        return false;
+    }
+
+    void EndTreePress(HWND window, POINT point) {
+        const TreePress press = std::exchange(treePress_, {});
+        if (GetCapture() == window) ReleaseCapture();
+        if (busy_ || Interrupted() || press.pane > count_ || press.pane != active_ ||
+            !navigationTree_ || TreeItemAt(window, point) != press.item) return;
+        Operation operation(*this);
+        MapWindowPoints(window, treeHost_, &point, 1);
+        auto tree = navigationTree_;
+        ComPtr<IShellItem> item;
+        SFGAOF attrs = 0;
+        PIDLIST_ABSOLUTE folder = nullptr;
+        if (FAILED(tree->HitTest(&point, item.GetAddressOf())) || !item ||
+            FAILED(item->GetAttributes(SFGAO_FOLDER, &attrs)) || !(attrs & SFGAO_FOLDER) ||
+            FAILED(SHGetIDListFromObject(item.Get(), &folder))) return;
+        Pidl target(folder, CoTaskMemFree);
+        if (Interrupted() || FrontTab(GetAncestor(tab_, GA_ROOT)) != tab_) return;
+        auto browser = panes_[press.pane - 1].browser;
+        if (!browser) return;
+        customized_ = true;
+        HRESULT result = browser->BrowseToIDList(target.get(), SBSP_ABSOLUTE);
+        if (FAILED(result) && g_running) Wh_Log(L"左侧导航树打开附加窗格失败 0x%08X", static_cast<unsigned>(result));
+    }
+
+    static LRESULT CALLBACK NavigationTreeProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+        auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
+        POINT point{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        switch (msg) {
+            case WM_LBUTTONDOWN:
+            case WM_LBUTTONDBLCLK:
+                if (self->BeginTreePress(window, wp, point)) return 0;
+                break;
+            case WM_LBUTTONUP:
+                if (self->treePress_.item) {
+                    self->EndTreePress(window, point);
+                    return 0;
+                }
+                break;
+            case WM_MOUSEMOVE:
+                if (const auto press = self->treePress_; press.item) {
+                    const int dpi = Density(window);
+                    if (std::abs(point.x - press.point.x) >= GetSystemMetricsForDpi(SM_CXDRAG, dpi) ||
+                        std::abs(point.y - press.point.y) >= GetSystemMetricsForDpi(SM_CYDRAG, dpi)) {
+                        self->treePress_ = {};
+                        if (GetCapture() == window) ReleaseCapture();
+                    }
+                    return 0;
+                }
+                break;
+            case WM_CANCELMODE:
+                if (self->treePress_.item && GetCapture() == window) ReleaseCapture();
+                break;
+            case WM_CAPTURECHANGED:
+                self->treePress_ = {};
+                break;
+            case WM_NCDESTROY:
+                self->DetachNavigationTree();
+                break;
+        }
+        return DefSubclassProc(window, msg, wp, lp);
+    }
+
+    bool WatchPrimaryView(HWND view) {
+        if (view == slot_.view) return true;
+        if (!SetWindowSubclass(view, ViewProc, kSubclassId, reinterpret_cast<DWORD_PTR>(this))) return false;
+        if (slot_.view) RemoveWindowSubclass(slot_.view, ViewProc, kSubclassId);
+        slot_.view = view;
+        return true;
+    }
 
     void PostDeferredNavigation() {
         for (unsigned i = 0; i < panes_.size(); ++i) {
@@ -866,9 +1023,7 @@ private:
             if (!activeLabel_ || !hooks_) return false;
         }
         if (slot_.parent != slot.parent) return false;
-        if (slot_.view == slot.view) return true;
-        slot_.view = slot.view;
-        return SetWindowSubclass(slot.view, ViewProc, kSubclassId, data);
+        return WatchPrimaryView(slot.view);
     }
 
     bool AddPane(unsigned index, PCIDLIST_ABSOLUTE initial) {
@@ -963,8 +1118,9 @@ private:
         if (Interrupted()) return;
         saved_.mode = requested;
         MarkActive(std::min(active_, count_));
-        UpdateAppearance(true);
+        if (count_ != previous) UpdateAppearance(true);
         Arrange();
+        AttachNavigationTree();
         SaveWorkspace(primary_, saved_);
     }
 
@@ -979,6 +1135,7 @@ private:
     }
 
     void ReleaseSurface(bool restore) {
+        DetachNavigationTree();
         if (dragWindow_ && GetCapture() == slot_.parent) ReleaseCapture();
         dragWindow_ = nullptr;
         const Slot previous = std::exchange(slot_, {});
@@ -1358,6 +1515,7 @@ private:
         }
         if (msg == g_refreshMessage) {
             self->RestoreOnNavigation();
+            self->RefreshNavigationTree();
             return 0;
         }
         auto result = DefSubclassProc(window, msg, wp, lp);
@@ -1395,8 +1553,10 @@ private:
         auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
         if (msg == WM_NCDESTROY) {
             RemoveWindowSubclass(window, ViewProc, kSubclassId);
-            self->slot_.view = nullptr;
-            if (g_running && !self->detached_) PostMessageW(self->tab_, g_refreshMessage, 0, 0);
+            if (self->slot_.view == window) {
+                self->slot_.view = nullptr;
+                if (g_running && !self->detached_) PostMessageW(self->tab_, g_refreshMessage, 0, 0);
+            }
         }
         auto result = DefSubclassProc(window, msg, wp, lp);
         if (msg == WM_WINDOWPOSCHANGING && !self->clearRequested_ && self->geometry_.visible) {
@@ -1415,6 +1575,10 @@ private:
 
     const HWND tab_;
     Slot slot_{};
+    ComPtr<INameSpaceTreeControl> navigationTree_;
+    HWND treeHost_ = nullptr;
+    HWND treeWindow_ = nullptr;
+    TreePress treePress_{};
     SavedLayout saved_{};
     std::wstring primary_;
     Geometry geometry_{};
@@ -1601,25 +1765,50 @@ BOOL CALLBACK DetachExisting(HWND window, LPARAM) {
     return TRUE;
 }
 
+HWND TabForFileSlot(HWND parent) {
+    if (!HasClass(parent, L"CtrlNotifySink")) return nullptr;
+    HWND direct = GetParent(parent);
+    HWND dui = GetParent(direct);
+    HWND tab = GetParent(dui);
+    return HasClass(direct, L"DirectUIHWND") && HasClass(dui, L"DUIViewWndClassName") && HasClass(tab, kTabClass)
+               ? tab : nullptr;
+}
+
 HWND WINAPI CreateWindowHook(DWORD exStyle, LPCWSTR className, LPCWSTR title, DWORD style, int x, int y,
                              int width, int height, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
+    const bool atom = IS_INTRESOURCE(className);
+    const bool nativeView = (style & WS_CHILD) && className && !atom && wcscmp(className, kViewClass) == 0;
+    if (g_running && g_input.users && nativeView) {
+        if (auto workspace = Workspace::Get(TabForFileSlot(parent))) {
+            RECT rect{};
+            if (workspace->BoundPrimarySlot(parent, rect)) {
+                x = rect.left;
+                y = rect.top;
+                width = rect.right - rect.left;
+                height = rect.bottom - rect.top;
+            }
+        }
+    }
     HWND window = g_createWindowExW(exStyle, className, title, style, x, y, width, height, parent, menu, instance, param);
     if (!window || !g_running || !className) return window;
-    const bool atom = IS_INTRESOURCE(className);
     if (!(style & WS_CHILD) && (atom ? HasClass(window, L"CabinetWClass") : wcscmp(className, L"CabinetWClass") == 0)) {
         AttachFrame(window);
     }
-    if ((style & WS_CHILD) && (atom ? HasClass(window, kViewClass) : wcscmp(className, kViewClass) == 0) &&
-        HasClass(parent, L"CtrlNotifySink")) {
-        HWND direct = GetParent(parent);
-        HWND dui = GetParent(direct);
-        HWND tab = GetParent(dui);
-        if (HasClass(direct, L"DirectUIHWND") && HasClass(dui, L"DUIViewWndClassName") && HasClass(tab, kTabClass)) {
-            if (Workspace::Get(tab)) PostMessageW(tab, g_refreshMessage, 0, 0);
+    if (nativeView || ((style & WS_CHILD) && atom && HasClass(window, kViewClass))) {
+        if (HWND tab = TabForFileSlot(parent)) {
+            if (auto workspace = Workspace::Get(tab)) {
+                if (!workspace->AdoptPrimaryView(parent, window)) PostMessageW(tab, g_refreshMessage, 0, 0);
+            }
             else if (g_startupLayout && IsExplorerFrame(GetParent(tab))) {
                 PostMessageW(GetParent(tab), g_refreshMessage, 0, 0);
             }
         }
+    }
+    if (g_input.users && (style & WS_CHILD) && HasClass(parent, L"NamespaceTreeControl") &&
+        HasClass(window, WC_TREEVIEWW)) {
+        HWND direct = GetParent(GetParent(parent));
+        HWND tab = GetParent(GetParent(direct));
+        if (HasClass(tab, kTabClass) && Workspace::Get(tab)) PostMessageW(tab, g_refreshMessage, 0, 0);
     }
     return window;
 }
