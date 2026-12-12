@@ -45,3 +45,7 @@ v0.3.9 已在 Windows 11 x64、Notepad4 26.10.6392 x64 和 Windhawk 1.7.3 上验
 优先回归资源管理器右键入口。基线环境的「使用 Notepad4 编辑」只把文件路径传给 Notepad4，应单独核对合并与首帧。遇到挂载问题时，检查实际运行的 EXE 路径、Windhawk 的全局包含设置，以及 Mod 日志中的「侧栏已附加到窗口」。
 
 2026-12-10 使用 Windhawk 1.7.3 自带的 Clang 20.1.3 编译并加载 v0.3.5 的 `amd64` DLL。本机复测了创建提示保持打开时双击 TXT，以及确认创建后进入同一标签组。取消创建通过隔离回归。
+
+## 资源管理器多窗格
+
+[安装与使用](docs/explorer-multipane/README.md) · [Windhawk 单文件源码](explorer-multipane.wh.cpp)
