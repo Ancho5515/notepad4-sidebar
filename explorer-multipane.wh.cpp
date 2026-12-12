@@ -2,49 +2,119 @@
 // @id              explorer-multipane
 // @name            资源管理器多窗格
 // @description     在 Windows 11 资源管理器的文件列表区域内嵌独立 Shell 文件视图
-// @version         0.1.1
+// @version         0.2.1
 // @author          Ancho
 // @github          https://github.com/Ancho5515/sidebar
+// @license         MIT
 // @include         explorer.exe
 // @architecture    amd64
-// @compilerOptions -lcomctl32 -lole32 -loleaut32 -lshell32 -luuid
+// @compilerOptions -lcomctl32 -lole32 -loleaut32 -lshell32 -luuid -lgdi32 -ladvapi32 -luxtheme
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
-// - startSplit: false
-//   $name: 打开资源管理器时使用左右双窗格
+// - startupLayout: 0
+//   $name: 初始布局
+//   $description: 从单窗格开始时，可通过窗口系统菜单手动开启分栏。
+//   $options:
+//   - 0: 原生单窗格
+//   - 1: 左右双窗格
+//   - 2: 上下双窗格
+//   - 3: 四窗格
+//   - 4: 恢复主目录对应的工作区
+// - rememberWorkspace: false
+//   $name: 保存目录工作区
+//   $description: 将布局、分隔比例、附加窗格路径保存在本机 Windhawk 数据目录。
 // ==/WindhawkModSettings==
 
 // SPDX-License-Identifier: MIT
 
 #include <windows.h>
 #include <winternl.h>
+#include <windowsx.h>
 #include <commctrl.h>
 #include <exdisp.h>
 #include <shlguid.h>
 #include <shlobj.h>
+#include <uxtheme.h>
 #include <wrl/client.h>
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <cstdint>
 #include <cwchar>
 #include <memory>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
 constexpr UINT_PTR kSubclassId = 1;
-constexpr UINT kSingleCommand = 0xA5D0;
-constexpr UINT kSplitCommand = 0xA5E0;
+constexpr UINT kMenuRoot = 0xA590;
+constexpr UINT kMenuFirst = 0xA5A0;
+constexpr UINT kLayoutButton = 100;
+constexpr UINT kBack = 200, kForward = 201, kUp = 202, kRefresh = 203, kGo = 204, kOpenInPrimary = 205;
+constexpr UINT kCut = 206, kCopy = 207, kPaste = 208, kChangeView = 209;
+constexpr UINT kNavigationResult = WM_APP + 1;
 constexpr wchar_t kTabClass[] = L"ShellTabWindowClass";
 constexpr wchar_t kViewClass[] = L"SHELLDLL_DefView";
-constexpr wchar_t kPaneName[] = L"附加文件窗格";
+constexpr wchar_t kSurfaceClass[] = L"Ancho.ExplorerMultiPane.Surface.2";
+constexpr wchar_t kHotButton[] = L"Ancho.ExplorerMultiPane.ButtonHot";
+constexpr wchar_t kMenuTitle[] = L"多窗格";
+constexpr std::array kLayoutNames{L"原生单窗格", L"左右双窗格", L"上下双窗格", L"四窗格"};
+constexpr std::array kPaneCommands{
+    L"后退", L"前进", L"上一级", L"刷新", L"转到", L"在主窗格打开",
+    L"剪切", L"复制", L"粘贴", L"切换详细信息和缩略图",
+};
+constexpr std::array kPaneIcons{
+    L'\uE72B', L'\uE72A', L'\uE74A', L'\uE72C', L'\uE8AD', L'\uE8DA',
+    L'\uE8C6', L'\uE8C8', L'\uE77F', L'\uECA5',
+};
+
+enum class Layout : unsigned { Single, LeftRight, TopBottom, Grid };
+enum class SurfaceKind { Bar, Pane, DividerX, DividerY };
+
+constexpr unsigned ExtraCount(Layout layout) {
+    if (layout == Layout::Single) return 0;
+    return layout == Layout::Grid ? 3 : 1;
+}
+
+struct SavedLayout {
+    Layout mode = Layout::Single;
+    int horizontal = 500;
+    int vertical = 500;
+    std::array<std::wstring, 3> paths;
+};
 
 std::atomic<bool> g_running{false};
-bool g_startSplit;
+unsigned g_startupLayout;
+bool g_rememberWorkspace;
+HINSTANCE g_module;
 UINT g_attachMessage;
 UINT g_detachMessage;
-UINT g_startMessage;
+UINT g_refreshMessage;
 decltype(&CreateWindowExW) g_createWindowExW;
+SRWLOCK g_tabsLock = SRWLOCK_INIT;
+std::vector<HWND> g_tabs;
+
+bool DescendantOrSelf(HWND parent, HWND window) {
+    return parent && window && (parent == window || IsChild(parent, window));
+}
+
+void Position(HWND window, const RECT& area, UINT flags = 0) {
+    SetWindowPos(window, nullptr, area.left, area.top, area.right - area.left, area.bottom - area.top,
+                 flags | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+}
+
+// A stalled or reentrant apartment keeps its callback code mapped until Explorer exits.
+void KeepModuleMapped() {
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                       reinterpret_cast<PCWSTR>(&KeepModuleMapped), &module);
+}
 
 bool HasClass(HWND window, PCWSTR expected) {
     wchar_t name[80];
@@ -97,13 +167,13 @@ Slot FindSlot(HWND tab) {
 
 using Pidl = std::unique_ptr<ITEMIDLIST, decltype(&CoTaskMemFree)>;
 
-Pidl PrimaryFolder(HWND frame, HWND tab, HWND viewWindow) {
-    Pidl folder(nullptr, CoTaskMemFree);
+ComPtr<IShellBrowser> FindPrimaryBrowser(HWND tab) {
+    HWND frame = GetAncestor(tab, GA_ROOT);
     ComPtr<IShellWindows> windows;
     if (FAILED(CoCreateInstance(CLSID_ShellWindows, nullptr, CLSCTX_LOCAL_SERVER,
-                                IID_PPV_ARGS(windows.GetAddressOf())))) return folder;
+                                IID_PPV_ARGS(windows.GetAddressOf())))) return {};
     long count = 0;
-    if (FAILED(windows->get_Count(&count))) return folder;
+    if (FAILED(windows->get_Count(&count))) return {};
     for (long i = 0; i < count; ++i) {
         VARIANT index{};
         index.vt = VT_I4;
@@ -120,151 +190,1165 @@ Pidl PrimaryFolder(HWND frame, HWND tab, HWND viewWindow) {
         if (FAILED(item.As(&services)) ||
             FAILED(services->QueryService(SID_STopLevelBrowser, IID_PPV_ARGS(browser.GetAddressOf()))) ||
             FAILED(browser->GetWindow(&tabWindow)) || tabWindow != tab) continue;
-        ComPtr<IShellView> view;
-        ComPtr<IFolderView> folderView;
-        HWND actualView = nullptr;
-        ComPtr<IPersistFolder2> persist;
-        PIDLIST_ABSOLUTE pidl = nullptr;
-        if (SUCCEEDED(browser->QueryActiveShellView(view.GetAddressOf())) && view &&
-            SUCCEEDED(view->GetWindow(&actualView)) && actualView == viewWindow &&
-            SUCCEEDED(view.As(&folderView)) &&
-            SUCCEEDED(folderView->GetFolder(IID_PPV_ARGS(persist.GetAddressOf()))) &&
-            SUCCEEDED(persist->GetCurFolder(&pidl))) folder.reset(pidl);
-        break;
+        return browser;
     }
-    return folder;
+    return {};
 }
 
-class Split : public std::enable_shared_from_this<Split> {
-public:
-    Split(HWND tab, Slot slot) : tab_(tab), parent_(slot.parent), view_(slot.view) {}
+Pidl FolderOfView(IShellView* view) {
+    ComPtr<IFolderView> folder;
+    ComPtr<IPersistFolder2> persist;
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    if (view && SUCCEEDED(view->QueryInterface(IID_PPV_ARGS(folder.GetAddressOf()))) &&
+        SUCCEEDED(folder->GetFolder(IID_PPV_ARGS(persist.GetAddressOf())))) persist->GetCurFolder(&pidl);
+    return Pidl(pidl, CoTaskMemFree);
+}
 
-    bool Start(HWND frame) {
-        initializing_ = true;
-        const bool started = CreateView(frame);
-        initializing_ = false;
-        if (!started || stopping_) {
-            Stop(false);
+Pidl PrimaryFolder(HWND tab, HWND nativeView) {
+    auto browser = FindPrimaryBrowser(tab);
+    ComPtr<IShellView> view;
+    HWND actual = nullptr;
+    if (browser && SUCCEEDED(browser->QueryActiveShellView(view.GetAddressOf())) && view &&
+        SUCCEEDED(view->GetWindow(&actual)) && actual == nativeView) return FolderOfView(view.Get());
+    return Pidl(nullptr, CoTaskMemFree);
+}
+
+std::wstring ParsingName(PCIDLIST_ABSOLUTE folder) {
+    PWSTR path = nullptr;
+    if (folder) SHGetNameFromIDList(folder, SIGDN_DESKTOPABSOLUTEPARSING, &path);
+    std::unique_ptr<wchar_t, decltype(&CoTaskMemFree)> owned(path, CoTaskMemFree);
+    return path ? std::wstring(path) : std::wstring{};
+}
+
+Pidl ParseFolder(PCWSTR path) {
+    PIDLIST_ABSOLUTE pidl = nullptr;
+    SFGAOF attrs = 0;
+    if (path[0]) SHParseDisplayName(path, nullptr, &pidl, SFGAO_FOLDER, &attrs);
+    Pidl result(pidl, CoTaskMemFree);
+    if (!(attrs & SFGAO_FOLDER)) result.reset();
+    return result;
+}
+
+std::wstring WorkspaceKey(std::wstring_view path) {
+    uint64_t hash = 14695981039346656037ULL;
+    for (wchar_t ch : path) hash = (hash ^ static_cast<uint16_t>(ch)) * 1099511628211ULL;
+    wchar_t key[36];
+    swprintf(key, ARRAYSIZE(key), L"workspace_v1_%016llx", static_cast<unsigned long long>(hash));
+    return key;
+}
+
+constexpr wchar_t kFieldSeparator = L'\x1f';
+constexpr size_t kMaxStoredPath = 4096;
+
+bool CanStorePath(std::wstring_view path) {
+    return path.size() <= kMaxStoredPath && path.find_first_of(L"\x1f\r\n") == std::wstring_view::npos;
+}
+
+SavedLayout ReadWorkspace(const std::wstring& primary) {
+    SavedLayout saved;
+    if (primary.empty() || !CanStorePath(primary)) return saved;
+    const auto key = WorkspaceKey(primary);
+    std::wstring buffer(4 * kMaxStoredPath + 32, L'\0');
+    size_t chars = Wh_GetStringValue(key.c_str(), buffer.data(), buffer.size());
+    if (chars == 0 || chars >= buffer.size()) return saved;
+    buffer.resize(chars);
+    std::array<std::wstring_view, 7> fields;
+    std::wstring_view remainder(buffer);
+    for (size_t i = 0; i < fields.size() - 1; ++i) {
+        size_t separator = remainder.find(kFieldSeparator);
+        if (separator == std::wstring_view::npos) return saved;
+        fields[i] = remainder.substr(0, separator);
+        remainder.remove_prefix(separator + 1);
+    }
+    fields.back() = remainder;
+    if (fields[3] != primary) return saved;
+    auto number = [](std::wstring_view field) {
+        if (field.empty() || field.size() > 3) return -1;
+        int result = 0;
+        for (wchar_t ch : field) {
+            if (ch < L'0' || ch > L'9') return -1;
+            result = 10 * result + ch - L'0';
+        }
+        return result;
+    };
+    int mode = number(fields[0]);
+    int horizontal = number(fields[1]);
+    int vertical = number(fields[2]);
+    if (mode < 0 || mode > 3 || horizontal < 1 || horizontal > 999 || vertical < 1 || vertical > 999) return saved;
+    saved.mode = static_cast<Layout>(mode);
+    saved.horizontal = horizontal;
+    saved.vertical = vertical;
+    for (unsigned i = 0; i < saved.paths.size(); ++i) {
+        if (CanStorePath(fields[i + 4])) saved.paths[i] = fields[i + 4];
+    }
+    return saved;
+}
+
+void SaveWorkspace(const std::wstring& primary, const SavedLayout& saved) {
+    if (!g_running || !g_rememberWorkspace || primary.empty() || !CanStorePath(primary)) return;
+    auto value = std::to_wstring(static_cast<unsigned>(saved.mode)) + kFieldSeparator +
+                 std::to_wstring(saved.horizontal) + kFieldSeparator + std::to_wstring(saved.vertical) +
+                 kFieldSeparator + primary;
+    for (const auto& path : saved.paths) {
+        value.push_back(kFieldSeparator);
+        if (CanStorePath(path)) value += path;
+    }
+    Wh_SetStringValue(WorkspaceKey(primary).c_str(), value.c_str());
+}
+
+class NavigationEvents final : public IExplorerBrowserEvents {
+public:
+    explicit NavigationEvents(HWND window) : window_(window) {}
+    void Disconnect() { window_ = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID iid, void** result) override {
+        if (!result) return E_POINTER;
+        *result = nullptr;
+        if (iid != IID_IUnknown && iid != IID_IExplorerBrowserEvents) return E_NOINTERFACE;
+        *result = static_cast<IExplorerBrowserEvents*>(this);
+        AddRef();
+        return S_OK;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs_; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG remaining = --refs_;
+        if (!remaining) delete this;
+        return remaining;
+    }
+    HRESULT STDMETHODCALLTYPE OnNavigationPending(PCIDLIST_ABSOLUTE) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnViewCreated(IShellView*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE OnNavigationComplete(PCIDLIST_ABSOLUTE) override { return Report(true); }
+    HRESULT STDMETHODCALLTYPE OnNavigationFailed(PCIDLIST_ABSOLUTE) override { return Report(false); }
+
+private:
+    HRESULT Report(bool ok) {
+        HWND window = window_;
+        if (window) PostMessageW(window, kNavigationResult, ok, 0);
+        return S_OK;
+    }
+    std::atomic<ULONG> refs_{1};
+    std::atomic<HWND> window_;
+};
+
+struct Workspace;
+
+struct Surface {
+    Workspace* owner;
+    SurfaceKind kind;
+    unsigned index = 0;
+    HWND window = nullptr;
+};
+
+struct Pane {
+    Pane(Workspace* owner, unsigned index) : surface{owner, SurfaceKind::Pane, index} {}
+
+    Surface surface;
+    HWND address = nullptr;
+    RECT addressBounds{};
+    std::array<HWND, kPaneCommands.size()> buttons{};
+    ComPtr<IExplorerBrowser> browser;
+    ComPtr<NavigationEvents> events;
+    DWORD cookie = 0;
+    bool advised = false;
+    bool initialized = false;
+};
+
+struct InputHooks {
+    HHOOK messages = nullptr;
+    HHOOK focus = nullptr;
+    unsigned users = 0;
+};
+
+thread_local InputHooks g_input;
+
+LRESULT CALLBACK SurfaceProc(HWND, UINT, WPARAM, LPARAM);
+LRESULT CALLBACK MessageHook(int, WPARAM, LPARAM);
+LRESULT CALLBACK FocusHook(int, WPARAM, LPARAM);
+
+LRESULT CALLBACK IconButtonProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    if (msg == WM_MOUSEMOVE && !GetPropW(window, kHotButton)) {
+        TRACKMOUSEEVENT mouse{sizeof(mouse), TME_LEAVE, window, 0};
+        if (TrackMouseEvent(&mouse)) {
+            SetPropW(window, kHotButton, reinterpret_cast<HANDLE>(1));
+            InvalidateRect(window, nullptr, FALSE);
+        }
+    } else if (msg == WM_MOUSELEAVE || msg == WM_ENABLE || msg == WM_NCDESTROY) {
+        RemovePropW(window, kHotButton);
+        if (msg == WM_NCDESTROY) RemoveWindowSubclass(window, IconButtonProc, kSubclassId);
+        else InvalidateRect(window, nullptr, FALSE);
+    }
+    return DefSubclassProc(window, msg, wp, lp);
+}
+
+bool EnableInputHooks() {
+    if (!g_input.users) {
+        DWORD thread = GetCurrentThreadId();
+        g_input.messages = SetWindowsHookExW(WH_GETMESSAGE, MessageHook, nullptr, thread);
+        if (!g_input.messages) return false;
+        g_input.focus = SetWindowsHookExW(WH_CBT, FocusHook, nullptr, thread);
+        if (!g_input.focus) {
+            UnhookWindowsHookEx(g_input.messages);
+            g_input = {};
             return false;
         }
-        Arrange();
-        return !stopping_;
+    }
+    ++g_input.users;
+    return true;
+}
+
+void DisableInputHooks() {
+    if (--g_input.users == 0) {
+        UnhookWindowsHookEx(g_input.messages);
+        UnhookWindowsHookEx(g_input.focus);
+        g_input = {};
+    }
+}
+
+bool IsDark() {
+    DWORD value = 1, size = sizeof(value);
+    RegGetValueW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
+                 L"AppsUseLightTheme", RRF_RT_REG_DWORD, nullptr, &value, &size);
+    return value == 0;
+}
+
+int Density(HWND window) {
+    UINT dpi = GetDpiForWindow(window);
+    return dpi ? dpi : USER_DEFAULT_SCREEN_DPI;
+}
+
+int Scale(int logical, int dpi) { return MulDiv(logical, dpi, USER_DEFAULT_SCREEN_DPI); }
+
+int Cut(int length, int ratio, int minimum) {
+    return std::clamp(MulDiv(length, ratio, 1000), minimum, length - minimum);
+}
+
+struct Geometry {
+    RECT bar{}, xDivider{}, yDivider{};
+    std::array<RECT, 4> cells{};
+    bool visible = false;
+};
+
+Geometry CalculateGeometry(RECT rect, int dpi, const SavedLayout& saved) {
+    Geometry geometry;
+    geometry.cells[0] = rect;
+    const bool columns = saved.mode == Layout::LeftRight || saved.mode == Layout::Grid;
+    const bool rows = saved.mode == Layout::TopBottom || saved.mode == Layout::Grid;
+    const int gap = Scale(6, dpi);
+    const int bar = Scale(33, dpi);
+    const int minWidth = Scale(252, dpi);
+    const int minHeight = Scale(132, dpi);
+    const int width = rect.right;
+    const int height = rect.bottom - bar;
+    if (saved.mode == Layout::Single || width < (columns ? 2 * minWidth + gap : minWidth) ||
+        height < (rows ? 2 * minHeight + gap : minHeight)) return geometry;
+    geometry.visible = true;
+    geometry.bar = {0, 0, width, bar};
+    const int x = columns ? Cut(width - gap, saved.horizontal, minWidth) : width;
+    const int y = rows ? bar + Cut(height - gap, saved.vertical, minHeight) : rect.bottom;
+    geometry.cells[0] = {0, bar, x, y};
+    if (columns) {
+        geometry.xDivider = {x, bar, x + gap, rect.bottom};
+        geometry.cells[1] = {x + gap, bar, width, y};
+    }
+    if (rows) {
+        geometry.yDivider = {0, y, width, y + gap};
+        geometry.cells[columns ? 2 : 1] = {0, y + gap, x, rect.bottom};
+        if (columns) geometry.cells[3] = {x + gap, y + gap, width, rect.bottom};
+    }
+    return geometry;
+}
+
+struct Workspace : std::enable_shared_from_this<Workspace> {
+    explicit Workspace(HWND tab) : tab_(tab) {}
+
+    static std::shared_ptr<Workspace> Get(HWND tab) {
+        DWORD_PTR data = 0;
+        if (!GetWindowSubclass(tab, TabProc, kSubclassId, &data)) return {};
+        return reinterpret_cast<Workspace*>(data)->shared_from_this();
     }
 
-    bool Stop(bool restore) {
-        stopping_ = true;
+    static std::shared_ptr<Workspace> Create(HWND tab) {
+        auto workspace = std::make_shared<Workspace>(tab);
+        if (!SetWindowSubclass(tab, TabProc, kSubclassId, reinterpret_cast<DWORD_PTR>(workspace.get()))) return {};
+        bool registered = false;
+        AcquireSRWLockExclusive(&g_tabsLock);
+        if (g_running) {
+            try {
+                g_tabs.push_back(tab);
+                registered = true;
+            } catch (const std::bad_alloc&) {
+                registered = false;
+            }
+        }
+        ReleaseSRWLockExclusive(&g_tabsLock);
+        if (!registered) {
+            RemoveWindowSubclass(tab, TabProc, kSubclassId);
+            return {};
+        }
+        workspace->owner_ = workspace;
+        return workspace;
+    }
+
+    Layout Mode() const { return saved_.mode; }
+
+    void SetMode(Layout requested, bool startup = false) {
+        if (busy_ || detached_ || !g_running) return;
+        if (startup && loaded_) return;
+        if (!startup && requested == Layout::Single) {
+            saved_.mode = Layout::Single;
+            SaveWorkspace(primary_, saved_);
+            ClearSurface(true);
+            return;
+        }
+        Operation operation(*this);
+        const Slot slot = slot_.view ? slot_ : FindSlot(tab_);
+        if (!slot.view) return;
+
+        Pidl initial(nullptr, CoTaskMemFree);
+        if (!loaded_ || !slot_.parent || ExtraCount(requested) > ExtraCount(saved_.mode)) {
+            initial = PrimaryFolder(tab_, slot.view);
+            if (Interrupted()) return;
+        }
+        if (!loaded_) {
+            primary_ = ParsingName(initial.get());
+            loaded_ = true;
+            if (g_rememberWorkspace || (startup && g_startupLayout == 4)) saved_ = ReadWorkspace(primary_);
+            if (startup && g_startupLayout == 4) requested = saved_.mode;
+            saved_.mode = Layout::Single;
+        }
+        if (requested == Layout::Single) return;
+        Apply(requested, slot, initial.get());
+    }
+
+    void Refresh() {
+        if (busy_ || detached_ || !g_running || saved_.mode == Layout::Single) return;
+        if (slot_.view) return;
+        const Slot slot = FindSlot(tab_);
+        if (!slot.view) {
+            ClearSurface(false);
+            return;
+        }
+        Operation operation(*this);
+        auto folder = PrimaryFolder(tab_, slot.view);
+        if (Interrupted()) return;
+        primary_ = ParsingName(folder.get());
+        Apply(saved_.mode, slot, folder.get());
+    }
+
+    bool Detach(bool restore) {
+        detached_ = true;
         RemoveWindowSubclass(tab_, TabProc, kSubclassId);
-        RemoveWindowSubclass(parent_, ParentProc, kSubclassId);
-        RemoveWindowSubclass(view_, ViewProc, kSubclassId);
-        if (restore && GetParent(view_) == parent_) {
-            RECT area{};
-            GetClientRect(parent_, &area);
-            Position(view_, area);
-        }
-        if (initializing_) return false;
-        if (initialized_) {
-            initialized_ = false;
-            browser_->Destroy();
-        }
-        browser_.Reset();
-        if (pane_) DestroyWindow(pane_);
-        pane_ = nullptr;
-        if (ole_) OleUninitialize();
-        ole_ = false;
+        AcquireSRWLockExclusive(&g_tabsLock);
+        std::erase(g_tabs, tab_);
+        ReleaseSRWLockExclusive(&g_tabsLock);
+        ClearSurface(restore);
+        if (busy_) return false;
         owner_.reset();
         return true;
     }
 
-    static std::shared_ptr<Split> Get(HWND tab) {
-        DWORD_PTR data = 0;
-        if (!GetWindowSubclass(tab, TabProc, kSubclassId, &data)) return {};
-        return reinterpret_cast<Split*>(data)->shared_from_this();
+    void UpdateFocus(HWND focused) {
+        if (detached_ || !geometry_.visible) return;
+        unsigned active = 0;
+        for (const Pane& pane : panes_) {
+            if (DescendantOrSelf(pane.surface.window, focused)) active = pane.surface.index + 1;
+        }
+        MarkActive(active);
+    }
+
+    bool Translate(MSG& msg) {
+        if (busy_ || detached_ || !geometry_.visible ||
+            (msg.message != WM_KEYDOWN && msg.message != WM_SYSKEYDOWN)) return false;
+        if (msg.hwnd != GetFocus()) return false;
+        for (Pane& pane : panes_) {
+            if (DescendantOrSelf(pane.surface.window, msg.hwnd)) {
+                Operation operation(*this);
+                return PaneKey(pane, msg);
+            }
+        }
+        return false;
+    }
+
+    LRESULT OnSurface(Surface& surface, UINT msg, WPARAM wp, LPARAM lp) {
+        switch (msg) {
+            case WM_COMMAND:
+                if (surface.kind == SurfaceKind::Pane && (HIWORD(wp) == EN_SETFOCUS || HIWORD(wp) == EN_KILLFOCUS)) {
+                    InvalidateRect(surface.window, nullptr, FALSE);
+                    return 0;
+                }
+                if (!g_running || HIWORD(wp) != BN_CLICKED || !lp || busy_ || detached_) break;
+                if (surface.kind == SurfaceKind::Bar && LOWORD(wp) >= kLayoutButton &&
+                    LOWORD(wp) < kLayoutButton + kLayoutNames.size()) {
+                    SetMode(static_cast<Layout>(LOWORD(wp) - kLayoutButton));
+                    return 0;
+                }
+                if (surface.kind == SurfaceKind::Pane && LOWORD(wp) >= kBack && LOWORD(wp) <= kChangeView) {
+                    Operation operation(*this);
+                    MarkActive(surface.index + 1);
+                    Navigate(panes_[surface.index], LOWORD(wp));
+                    return 0;
+                }
+                break;
+            case WM_DRAWITEM:
+                if (lp && reinterpret_cast<const DRAWITEMSTRUCT*>(lp)->CtlType == ODT_BUTTON) {
+                    DrawIconButton(*reinterpret_cast<const DRAWITEMSTRUCT*>(lp));
+                    return TRUE;
+                }
+                break;
+            case kNavigationResult:
+                if (surface.kind == SurfaceKind::Pane && !detached_ && g_running) {
+                    if (busy_) {
+                        navigationResults_[surface.index] = wp ? 1 : -1;
+                    } else {
+                        Operation operation(*this);
+                        UpdateAddress(panes_[surface.index], wp != 0);
+                    }
+                    return 0;
+                }
+                break;
+            case WM_PAINT: {
+                PAINTSTRUCT paint{};
+                HDC dc = BeginPaint(surface.window, &paint);
+                RECT area{};
+                GetClientRect(surface.window, &area);
+                FillRect(dc, &area, Background(false));
+                if (IsDivider(surface.kind)) {
+                    RECT line = area;
+                    if (surface.kind == SurfaceKind::DividerX) {
+                        line.left = (area.right + area.left) / 2;
+                        line.right = line.left + 1;
+                    } else {
+                        line.top = (area.bottom + area.top) / 2;
+                        line.bottom = line.top + 1;
+                    }
+                    FillRect(dc, &line, GetCapture() == surface.window ? GetSysColorBrush(COLOR_HIGHLIGHT) :
+                             dark_ ? DividerBrush(dc) : GetSysColorBrush(COLOR_3DSHADOW));
+                }
+                if (surface.kind == SurfaceKind::Pane && !IsRectEmpty(&panes_[surface.index].addressBounds)) {
+                    RECT bounds = panes_[surface.index].addressBounds;
+                    DrawRoundedFill(dc, bounds, dark_ ? kDarkField : GetSysColor(COLOR_WINDOW));
+                    if (GetFocus() == panes_[surface.index].address) {
+                        bounds.left += Scale(4, dpi_);
+                        bounds.right -= Scale(4, dpi_);
+                        bounds.top = bounds.bottom - Scale(2, dpi_);
+                        FillRect(dc, &bounds, GetSysColorBrush(COLOR_HIGHLIGHT));
+                    }
+                }
+                if ((surface.kind == SurfaceKind::Pane && surface.index + 1 == active_) ||
+                    (surface.kind == SurfaceKind::Bar && active_ == 0)) {
+                    area.bottom = area.top + Scale(2, dpi_);
+                    FillRect(dc, &area, GetSysColorBrush(COLOR_HIGHLIGHT));
+                }
+                EndPaint(surface.window, &paint);
+                return 0;
+            }
+            case WM_CTLCOLORSTATIC:
+            case WM_CTLCOLOREDIT: {
+                if (!dark_) break;
+                HDC dc = reinterpret_cast<HDC>(wp);
+                const bool edit = msg == WM_CTLCOLOREDIT;
+                SetTextColor(dc, RGB(240, 240, 240));
+                SetBkColor(dc, edit ? kDarkField : kDarkBar);
+                return reinterpret_cast<LRESULT>(Background(edit));
+            }
+            case WM_SETCURSOR:
+                if (IsDivider(surface.kind)) {
+                    SetCursor(LoadCursorW(nullptr, surface.kind == SurfaceKind::DividerX ? IDC_SIZEWE : IDC_SIZENS));
+                    return TRUE;
+                }
+                break;
+            case WM_LBUTTONDOWN:
+                if (IsDivider(surface.kind) && slot_.parent && geometry_.visible) {
+                    SetCapture(surface.window);
+                    InvalidateRect(surface.window, nullptr, FALSE);
+                    return 0;
+                }
+                break;
+            case WM_MOUSEMOVE:
+                if (IsDivider(surface.kind) && GetCapture() == surface.window && !busy_) {
+                    DragDivider(surface, lp);
+                    return 0;
+                }
+                break;
+            case WM_LBUTTONUP:
+            case WM_CANCELMODE:
+                if (IsDivider(surface.kind) && GetCapture() == surface.window) ReleaseCapture();
+                break;
+            case WM_CAPTURECHANGED:
+                if (IsDivider(surface.kind)) {
+                    InvalidateRect(surface.window, nullptr, FALSE);
+                    SaveWorkspace(primary_, saved_);
+                }
+                break;
+        }
+        return DefWindowProcW(surface.window, msg, wp, lp);
     }
 
 private:
-    bool CreateView(HWND frame) {
-        owner_ = shared_from_this();
-        const auto data = reinterpret_cast<DWORD_PTR>(this);
-        if (!SetWindowSubclass(tab_, TabProc, kSubclassId, data) ||
-            !SetWindowSubclass(parent_, ParentProc, kSubclassId, data) ||
-            !SetWindowSubclass(view_, ViewProc, kSubclassId, data)) return false;
-        if (FAILED(OleInitialize(nullptr))) return false;
-        ole_ = true;
-        auto folder = PrimaryFolder(frame, tab_, view_);
-        if (stopping_ || !g_running) return false;
-        if (!folder) {
-            PIDLIST_ABSOLUTE fallback = nullptr;
-            if (FAILED(SHGetKnownFolderIDList(FOLDERID_Profile, 0, nullptr, &fallback))) return false;
-            folder.reset(fallback);
+    class Operation {
+    public:
+        explicit Operation(Workspace& workspace) : workspace_(workspace) { workspace_.busy_ = true; }
+        ~Operation() {
+            workspace_.busy_ = false;
+            if (workspace_.clearRequested_) {
+                workspace_.clearRequested_ = false;
+                workspace_.ClearSurface(workspace_.restoreRequested_);
+            } else {
+                workspace_.PostDeferredNavigation();
+            }
+            if (workspace_.detached_) workspace_.owner_.reset();
         }
-        if (stopping_) return false;
-        pane_ = CreateWindowExW(0, WC_STATICW, kPaneName, WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
-                                0, 0, 0, 0, parent_, nullptr, GetModuleHandleW(nullptr), nullptr);
-        if (!pane_) return false;
-        HRESULT hr = CoCreateInstance(CLSID_ExplorerBrowser, nullptr, CLSCTX_INPROC_SERVER,
-                                      IID_PPV_ARGS(browser_.GetAddressOf()));
-        if (SUCCEEDED(hr) && !stopping_) {
-            const FOLDERSETTINGS settings{FVM_DETAILS, 0};
-            const RECT initial{0, 0, 1, 1};
-            hr = browser_->Initialize(pane_, &initial, &settings);
-            initialized_ = SUCCEEDED(hr);
+    private:
+        Workspace& workspace_;
+    };
+
+    bool Interrupted() const { return detached_ || clearRequested_ || !g_running; }
+
+    void PostDeferredNavigation() {
+        for (unsigned i = 0; i < panes_.size(); ++i) {
+            int result = std::exchange(navigationResults_[i], 0);
+            if (result && panes_[i].surface.window) PostMessageW(panes_[i].surface.window, kNavigationResult, result > 0, 0);
         }
-        if (SUCCEEDED(hr) && !stopping_) hr = browser_->SetOptions(EBO_NOBORDER);
-        if (SUCCEEDED(hr) && !stopping_) hr = browser_->BrowseToIDList(folder.get(), SBSP_ABSOLUTE);
-        Wh_Log(L"附加 Shell 视图初始化：0x%08X", static_cast<unsigned>(hr));
-        return SUCCEEDED(hr) && !stopping_;
     }
 
-    static void Position(HWND window, const RECT& area) {
-        SetWindowPos(window, nullptr, area.left, area.top, area.right - area.left, area.bottom - area.top,
-                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+    static bool IsDivider(SurfaceKind kind) {
+        return kind == SurfaceKind::DividerX || kind == SurfaceKind::DividerY;
+    }
+
+    static constexpr COLORREF kDarkBar = RGB(32, 32, 32);
+    static constexpr COLORREF kDarkField = RGB(45, 45, 45);
+
+    static HBRUSH DividerBrush(HDC dc) {
+        SetDCBrushColor(dc, RGB(66, 66, 66));
+        return static_cast<HBRUSH>(GetStockObject(DC_BRUSH));
+    }
+
+    void DrawRoundedFill(HDC dc, RECT bounds, COLORREF color) const {
+        HGDIOBJ oldPen = SelectObject(dc, GetStockObject(NULL_PEN));
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(DC_BRUSH));
+        COLORREF oldColor = SetDCBrushColor(dc, color);
+        const int radius = Scale(7, dpi_);
+        RoundRect(dc, bounds.left, bounds.top, bounds.right, bounds.bottom, radius, radius);
+        SetDCBrushColor(dc, oldColor);
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+    }
+
+    void DrawLayoutIcon(HDC dc, const RECT& area, Layout mode, COLORREF color) const {
+        int width = Scale(16, dpi_), height = Scale(13, dpi_);
+        int x = (area.left + area.right - width) / 2;
+        int y = (area.top + area.bottom - height) / 2;
+        HPEN border = CreatePen(PS_SOLID, Scale(1, dpi_), color);
+        if (!border) return;
+        HGDIOBJ oldPen = SelectObject(dc, border);
+        HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        const int corners = Scale(3, dpi_);
+        RoundRect(dc, x, y, x + width, y + height, corners, corners);
+        if (mode == Layout::LeftRight || mode == Layout::Grid) {
+            MoveToEx(dc, x + width / 2, y + 1, nullptr);
+            LineTo(dc, x + width / 2, y + height - 1);
+        }
+        if (mode == Layout::TopBottom || mode == Layout::Grid) {
+            MoveToEx(dc, x + 1, y + height / 2, nullptr);
+            LineTo(dc, x + width - 1, y + height / 2);
+        }
+        SelectObject(dc, oldBrush);
+        SelectObject(dc, oldPen);
+        DeleteObject(border);
+    }
+
+    void DrawIconButton(const DRAWITEMSTRUCT& draw) const {
+        const bool isLayout = draw.CtlID >= kLayoutButton && draw.CtlID < kLayoutButton + kLayoutNames.size();
+        const bool isCommand = draw.CtlID >= kBack && draw.CtlID < kBack + kPaneIcons.size();
+        if (!isLayout && !isCommand) return;
+        RECT bounds = draw.rcItem;
+        FillRect(draw.hDC, &bounds, Background(false));
+        const bool disabled = (draw.itemState & ODS_DISABLED) != 0;
+        const bool pressed = (draw.itemState & ODS_SELECTED) != 0;
+        const bool hot = !disabled && (GetPropW(draw.hwndItem, kHotButton) || (draw.itemState & ODS_HOTLIGHT));
+        const bool checked = isLayout && draw.CtlID - kLayoutButton == static_cast<unsigned>(saved_.mode);
+        const bool highlight = !disabled && (pressed || hot || checked);
+        if (highlight) {
+            InflateRect(&bounds, -Scale(1, dpi_), -Scale(1, dpi_));
+            COLORREF background = GetSysColor(COLOR_HIGHLIGHT);
+            if (!highContrast_) {
+                background = dark_ ? (pressed ? RGB(63, 63, 63) : RGB(47, 47, 47)) :
+                                      (pressed ? RGB(219, 219, 219) : RGB(233, 233, 233));
+            }
+            DrawRoundedFill(draw.hDC, bounds, background);
+        }
+        COLORREF color = disabled ? GetSysColor(COLOR_GRAYTEXT) : GetSysColor(COLOR_BTNTEXT);
+        if (highContrast_ && highlight) color = GetSysColor(COLOR_HIGHLIGHTTEXT);
+        else if (dark_) color = disabled ? RGB(117, 117, 117) : (checked ? RGB(127, 194, 255) : RGB(225, 225, 225));
+        else if (checked) color = GetSysColor(COLOR_HIGHLIGHT);
+        if (isLayout) {
+            DrawLayoutIcon(draw.hDC, bounds, static_cast<Layout>(draw.CtlID - kLayoutButton), color);
+        } else {
+            int savedDC = SaveDC(draw.hDC);
+            if (savedDC) {
+                if (icons_) SelectObject(draw.hDC, icons_);
+                SetBkMode(draw.hDC, TRANSPARENT);
+                SetTextColor(draw.hDC, color);
+                wchar_t glyph = kPaneIcons[draw.CtlID - kBack];
+                DrawTextW(draw.hDC, &glyph, 1, &bounds, DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+                RestoreDC(draw.hDC, savedDC);
+            }
+        }
+        if ((draw.itemState & (ODS_FOCUS | ODS_NOFOCUSRECT)) == ODS_FOCUS) {
+            InflateRect(&bounds, -Scale(2, dpi_), -Scale(2, dpi_));
+            DrawFocusRect(draw.hDC, &bounds);
+        }
+    }
+
+    HWND CreateSurface(Surface& surface, PCWSTR label) {
+        return CreateWindowExW(WS_EX_NOPARENTNOTIFY, kSurfaceClass, label,
+                               WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, 0, 0, 0, 0,
+                               slot_.parent, nullptr, g_module, &surface);
+    }
+
+    HWND CreateControl(HWND parent, PCWSTR kind, PCWSTR label, DWORD style, UINT id, DWORD exStyle = 0) {
+        return CreateWindowExW(exStyle, kind, label, WS_CHILD | WS_VISIBLE | WS_TABSTOP | style,
+                               0, 0, 0, 0, parent, reinterpret_cast<HMENU>(static_cast<UINT_PTR>(id)),
+                               g_module, nullptr);
+    }
+
+    HWND CreateIconButton(HWND parent, PCWSTR label, UINT id) {
+        HWND button = CreateControl(parent, WC_BUTTONW, label, BS_OWNERDRAW, id);
+        if (button && SetWindowSubclass(button, IconButtonProc, kSubclassId, 0)) {
+            if (tooltip_) {
+                TOOLINFOW tip{};
+                tip.cbSize = sizeof(tip);
+                tip.uFlags = TTF_IDISHWND | TTF_SUBCLASS;
+                tip.hwnd = parent;
+                tip.uId = reinterpret_cast<UINT_PTR>(button);
+                tip.lpszText = const_cast<PWSTR>(label);
+                SendMessageW(tooltip_, TTM_ADDTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+            }
+            return button;
+        }
+        if (button) DestroyWindow(button);
+        return nullptr;
+    }
+
+    bool BindSurface(Slot slot) {
+        const auto data = reinterpret_cast<DWORD_PTR>(this);
+        if (!slot_.parent) {
+            if (FAILED(OleInitialize(nullptr))) return false;
+            ole_ = true;
+            slot_.parent = slot.parent;
+            if (!SetWindowSubclass(slot.parent, ParentProc, kSubclassId, data) ||
+                !CreateSurface(bar_, L"多窗格布局") || !CreateSurface(xDivider_, L"左右分隔线") ||
+                !CreateSurface(yDivider_, L"上下分隔线")) return false;
+            tooltip_ = CreateWindowExW(WS_EX_TOOLWINDOW, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_NOPREFIX,
+                                       CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
+                                       bar_.window, nullptr, g_module, nullptr);
+            for (unsigned i = 0; i < layoutButtons_.size(); ++i) {
+                layoutButtons_[i] = CreateIconButton(bar_.window, kLayoutNames[i], kLayoutButton + i);
+                if (!layoutButtons_[i]) return false;
+            }
+            activeLabel_ = CreateWindowExW(0, WC_STATICW, L"活动窗格 1", WS_CHILD | WS_VISIBLE | SS_CENTERIMAGE,
+                                          0, 0, 0, 0, bar_.window, nullptr, g_module, nullptr);
+            hooks_ = EnableInputHooks();
+            if (!activeLabel_ || !hooks_) return false;
+        }
+        if (slot_.parent != slot.parent) return false;
+        if (slot_.view == slot.view) return true;
+        slot_.view = slot.view;
+        return SetWindowSubclass(slot.view, ViewProc, kSubclassId, data);
+    }
+
+    bool AddPane(unsigned index, PCIDLIST_ABSOLUTE initial) {
+        Pane& pane = panes_[index];
+        const auto title = L"文件窗格 " + std::to_wstring(index + 2);
+        if (!CreateSurface(pane.surface, title.c_str())) return false;
+        for (unsigned i = 0; i < pane.buttons.size(); ++i) {
+            pane.buttons[i] = CreateIconButton(pane.surface.window, kPaneCommands[i], kBack + i);
+            if (!pane.buttons[i]) return false;
+        }
+        pane.address = CreateControl(pane.surface.window, WC_EDITW, L"", ES_AUTOHSCROLL, 220);
+        if (!pane.address) return false;
+        SendMessageW(pane.address, EM_SETLIMITTEXT, 32767, 0);
+
+        HRESULT hr = CoCreateInstance(CLSID_ExplorerBrowser, nullptr, CLSCTX_INPROC_SERVER,
+                                      IID_PPV_ARGS(pane.browser.GetAddressOf()));
+        if (FAILED(hr) || Interrupted()) return false;
+        hr = pane.browser->SetOptions(EBO_NOBORDER | EBO_NOPERSISTVIEWSTATE);
+        const RECT first{0, 0, 1, 1};
+        const FOLDERSETTINGS settings{FVM_DETAILS, FWF_AUTOARRANGE};
+        if (SUCCEEDED(hr) && !Interrupted()) {
+            hr = pane.browser->Initialize(pane.surface.window, &first, &settings);
+            pane.initialized = SUCCEEDED(hr);
+        }
+        if (FAILED(hr) || Interrupted()) return false;
+        pane.events.Attach(new (std::nothrow) NavigationEvents(pane.surface.window));
+        if (!pane.events) return false;
+        hr = pane.browser->Advise(pane.events.Get(), &pane.cookie);
+        pane.advised = SUCCEEDED(hr);
+        if (FAILED(hr) || Interrupted()) return false;
+
+        auto requested = ParseFolder(saved_.paths[index].c_str());
+        if (Interrupted()) return false;
+        if (requested) hr = pane.browser->BrowseToIDList(requested.get(), SBSP_ABSOLUTE);
+        if ((!requested || FAILED(hr)) && initial && !Interrupted()) hr = pane.browser->BrowseToIDList(initial, SBSP_ABSOLUTE);
+        if ((!requested && !initial) || FAILED(hr)) {
+            PIDLIST_ABSOLUTE profile = nullptr;
+            if (Interrupted() || FAILED(SHGetKnownFolderIDList(FOLDERID_Profile, 0, nullptr, &profile))) return false;
+            Pidl owned(profile, CoTaskMemFree);
+            hr = pane.browser->BrowseToIDList(owned.get(), SBSP_ABSOLUTE);
+        }
+        Wh_Log(L"Shell 窗格 %u 初始化 0x%08X", index + 2, static_cast<unsigned>(hr));
+        return SUCCEEDED(hr) && !Interrupted();
+    }
+
+    void RemovePane(Pane& pane) {
+        if (pane.events) pane.events->Disconnect();
+        if (std::exchange(pane.advised, false)) pane.browser->Unadvise(pane.cookie);
+        if (std::exchange(pane.initialized, false)) pane.browser->Destroy();
+        pane.browser.Reset();
+        pane.events.Reset();
+        if (tooltip_ && pane.surface.window) {
+            TOOLINFOW tip{};
+            tip.cbSize = sizeof(tip);
+            tip.uFlags = TTF_IDISHWND;
+            tip.hwnd = pane.surface.window;
+            for (HWND button : pane.buttons) {
+                if (!button) continue;
+                tip.uId = reinterpret_cast<UINT_PTR>(button);
+                SendMessageW(tooltip_, TTM_DELTOOLW, 0, reinterpret_cast<LPARAM>(&tip));
+            }
+        }
+        if (pane.surface.window) DestroyWindow(pane.surface.window);
+        pane.address = nullptr;
+        pane.addressBounds = {};
+        pane.buttons.fill(nullptr);
+        navigationResults_[pane.surface.index] = 0;
+    }
+
+    void Apply(Layout requested, Slot slot, PCIDLIST_ABSOLUTE initial) {
+        if (slot_.parent && slot_.parent != slot.parent) {
+            ReleaseSurface(false);
+            if (Interrupted()) return;
+        }
+        if (!BindSurface(slot)) {
+            ReleaseSurface(true);
+            return;
+        }
+        if (Interrupted()) return;
+        const unsigned previous = count_;
+        const unsigned requestedCount = ExtraCount(requested);
+        while (count_ < requestedCount) {
+            if (!AddPane(count_, initial)) {
+                RemovePane(panes_[count_]);
+                while (count_ > previous) RemovePane(panes_[--count_]);
+                if (previous == 0) ReleaseSurface(true);
+                return;
+            }
+            ++count_;
+        }
+        while (count_ > requestedCount) RemovePane(panes_[--count_]);
+        if (Interrupted()) return;
+        saved_.mode = requested;
+        MarkActive(std::min(active_, count_));
+        UpdateAppearance(true);
+        Arrange();
+        SaveWorkspace(primary_, saved_);
+    }
+
+    void ClearSurface(bool restore) {
+        if (busy_) {
+            restoreRequested_ = restore;
+            clearRequested_ = true;
+            return;
+        }
+        Operation operation(*this);
+        ReleaseSurface(restore);
+    }
+
+    void ReleaseSurface(bool restore) {
+        const Slot previous = std::exchange(slot_, {});
+        geometry_ = {};
+        if (previous.view) RemoveWindowSubclass(previous.view, ViewProc, kSubclassId);
+        if (previous.parent) RemoveWindowSubclass(previous.parent, ParentProc, kSubclassId);
+        if (std::exchange(hooks_, false)) DisableInputHooks();
+        if (restore && previous.view && GetParent(previous.view) == previous.parent) {
+            HWND focused = GetFocus();
+            for (const auto& pane : panes_) {
+                if (DescendantOrSelf(pane.surface.window, focused)) SetFocus(previous.view);
+            }
+            RECT area{};
+            GetClientRect(previous.parent, &area);
+            Position(previous.view, area);
+        }
+        while (count_) RemovePane(panes_[--count_]);
+        if (tooltip_) DestroyWindow(std::exchange(tooltip_, nullptr));
+        for (Surface* surface : {&bar_, &xDivider_, &yDivider_}) {
+            if (surface->window) DestroyWindow(surface->window);
+        }
+        layoutButtons_.fill(nullptr);
+        activeLabel_ = nullptr;
+        active_ = 0;
+        if (font_) DeleteObject(std::exchange(font_, nullptr));
+        if (icons_) DeleteObject(std::exchange(icons_, nullptr));
+        if (darkBackground_) DeleteObject(std::exchange(darkBackground_, nullptr));
+        if (darkEdit_) DeleteObject(std::exchange(darkEdit_, nullptr));
+        if (std::exchange(ole_, false)) OleUninitialize();
+    }
+
+    HBRUSH Background(bool edit) const {
+        HBRUSH dark = edit ? darkEdit_ : darkBackground_;
+        return dark_ && dark ? dark : GetSysColorBrush(edit ? COLOR_WINDOW : COLOR_BTNFACE);
+    }
+
+    void UpdateAppearance(bool force) {
+        if (!slot_.parent || !bar_.window) return;
+        int dpi = Density(slot_.parent);
+        if (!force && dpi_ == dpi) return;
+        dpi_ = dpi;
+        HIGHCONTRASTW contrast{};
+        contrast.cbSize = sizeof(contrast);
+        highContrast_ = SystemParametersInfoW(SPI_GETHIGHCONTRAST, sizeof(contrast), &contrast, 0) &&
+                        (contrast.dwFlags & HCF_HIGHCONTRASTON);
+        dark_ = !highContrast_ && IsDark();
+        if (dark_ && !darkBackground_) darkBackground_ = CreateSolidBrush(kDarkBar);
+        if (dark_ && !darkEdit_) darkEdit_ = CreateSolidBrush(kDarkField);
+        NONCLIENTMETRICSW metrics{};
+        metrics.cbSize = sizeof(metrics);
+        HFONT old = font_;
+        HFONT oldIcons = icons_;
+        font_ = SystemParametersInfoForDpi(SPI_GETNONCLIENTMETRICS, sizeof(metrics), &metrics, 0, dpi) ?
+                    CreateFontIndirectW(&metrics.lfMessageFont) : nullptr;
+        icons_ = CreateFontW(-Scale(16, dpi), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+                             OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, DEFAULT_PITCH,
+                             L"Segoe Fluent Icons");
+        HFONT assigned = font_ ? font_ : static_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+        auto style = [this, assigned](HWND control) {
+            if (!control) return;
+            SendMessageW(control, WM_SETFONT, reinterpret_cast<WPARAM>(assigned), TRUE);
+            SetWindowTheme(control, dark_ ? L"DarkMode_Explorer" : nullptr, nullptr);
+        };
+        for (HWND button : layoutButtons_) style(button);
+        style(activeLabel_);
+        for (Pane& pane : panes_) {
+            for (HWND button : pane.buttons) style(button);
+            style(pane.address);
+            if (pane.surface.window) InvalidateRect(pane.surface.window, nullptr, FALSE);
+        }
+        InvalidateRect(bar_.window, nullptr, FALSE);
+        if (old) DeleteObject(old);
+        if (oldIcons) DeleteObject(oldIcons);
+    }
+
+    void PlaceControls(Pane& pane, const RECT& cell) {
+        const int width = cell.right - cell.left;
+        const int height = cell.bottom - cell.top;
+        const int inset = Scale(4, dpi_);
+        const int buttonHeight = Scale(27, dpi_);
+        const int buttonWidth = Scale(26, dpi_);
+        const int row = buttonHeight + inset;
+        int x = inset;
+        const auto place = [&](UINT command, int y) {
+            Position(pane.buttons[command - kBack], {x, y, x + buttonWidth, y + buttonHeight});
+            x += buttonWidth;
+        };
+        const bool compact = width < Scale(428, dpi_);
+        for (UINT command : {kBack, kForward, kUp, kRefresh}) place(command, inset);
+        const auto placeFileCommands = [&] {
+            x += Scale(6, dpi_);
+            for (UINT command : {kOpenInPrimary, kCut, kCopy, kPaste, kChangeView}) place(command, inset);
+        };
+        if (compact) placeFileCommands();
+        if (compact) x = inset;
+        const int y = compact ? inset + row : inset;
+        const int free = width - x - (compact ? buttonWidth : 6 * buttonWidth + Scale(6, dpi_)) - inset;
+        const int addressWidth = std::max(1, free - 2 * inset);
+        pane.addressBounds = {x + inset, y + 1, x + inset + addressWidth, y + buttonHeight - 1};
+        const int addressPadding = Scale(7, dpi_);
+        const int textTop = y + Scale(5, dpi_);
+        Position(pane.address, {x + inset + addressPadding, textTop,
+                               x + inset + addressWidth - addressPadding, y + buttonHeight - Scale(3, dpi_)});
+        x += addressWidth + 2 * inset;
+        place(kGo, y);
+        if (!compact) placeFileCommands();
+        InvalidateRect(pane.surface.window, nullptr, FALSE);
+        const int header = y + row;
+        pane.browser->SetRect(nullptr, {0, header, width, std::max(header + 1, height)});
     }
 
     void Arrange() {
-        if (stopping_ || initializing_ || !browser_ || !pane_) return;
-        RECT full{};
-        GetClientRect(parent_, &full);
-        const int minimum = MulDiv(180, GetDpiForWindow(parent_), 96);
-        const int gap = MulDiv(6, GetDpiForWindow(parent_), 96);
-        native_ = full;
-        if (full.right < 2 * minimum + gap || full.bottom < minimum) {
-            ShowWindow(pane_, SW_HIDE);
-            Position(view_, native_);
-            return;
+        if (!slot_.view || !slot_.parent || count_ == 0 || Interrupted()) return;
+        RECT rect{};
+        if (!GetClientRect(slot_.parent, &rect)) return;
+        UpdateAppearance(false);
+        geometry_ = CalculateGeometry(rect, dpi_, saved_);
+        Position(slot_.view, geometry_.cells[0]);
+        auto show = [](HWND window, const RECT& area) {
+            if (!window) return;
+            if (IsRectEmpty(&area)) ShowWindow(window, SW_HIDE);
+            else Position(window, area, SWP_SHOWWINDOW);
+        };
+        show(bar_.window, geometry_.bar);
+        show(xDivider_.window, geometry_.xDivider);
+        show(yDivider_.window, geometry_.yDivider);
+        if (geometry_.visible) {
+            const int inset = Scale(4, dpi_);
+            const int width = Scale(31, dpi_);
+            const int height = Scale(26, dpi_);
+            int x = inset;
+            for (HWND button : layoutButtons_) {
+                Position(button, {x, inset, x + width, inset + height});
+                x += width + Scale(2, dpi_);
+            }
+            Position(activeLabel_, {x + inset, inset, std::max<LONG>(x + inset, rect.right - inset), inset + height});
         }
-        native_.right = (full.right - gap) / 2;
-        const RECT extra{native_.right + gap, 0, full.right, full.bottom};
-        Position(view_, native_);
-        Position(pane_, extra);
-        const RECT browserRect{0, 0, extra.right - extra.left, extra.bottom};
-        auto browser = browser_;
-        browser->SetRect(nullptr, browserRect);
-        if (pane_) ShowWindow(pane_, SW_SHOWNOACTIVATE);
+        for (unsigned i = 0; i < count_ && !Interrupted(); ++i) {
+            const RECT& area = geometry_.cells[i + 1];
+            show(panes_[i].surface.window, area);
+            if (geometry_.visible && !Interrupted()) PlaceControls(panes_[i], area);
+        }
+    }
+
+    void ArrangeFromMessage() {
+        if (busy_ || detached_ || !g_running) return;
+        Operation operation(*this);
+        Arrange();
+    }
+
+    void MarkActive(unsigned index) {
+        if (index == active_) return;
+        active_ = index;
+        if (activeLabel_) {
+            wchar_t text[24];
+            swprintf(text, ARRAYSIZE(text), L"活动窗格 %u", index + 1);
+            SetWindowTextW(activeLabel_, text);
+        }
+        if (bar_.window) InvalidateRect(bar_.window, nullptr, FALSE);
+        for (auto& pane : panes_) {
+            if (pane.surface.window) InvalidateRect(pane.surface.window, nullptr, FALSE);
+        }
+    }
+
+    void DragDivider(const Surface& surface, LPARAM lp) {
+        POINT pointer{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+        MapWindowPoints(surface.window, slot_.parent, &pointer, 1);
+        RECT area{};
+        GetClientRect(slot_.parent, &area);
+        const int gap = Scale(6, dpi_);
+        if (surface.kind == SurfaceKind::DividerX && area.right > gap) {
+            saved_.horizontal = std::clamp(MulDiv(pointer.x - gap / 2, 1000, area.right - gap), 1, 999);
+        }
+        const int top = geometry_.bar.bottom;
+        if (surface.kind == SurfaceKind::DividerY && area.bottom > top + gap) {
+            saved_.vertical = std::clamp(MulDiv(pointer.y - top - gap / 2, 1000, area.bottom - top - gap), 1, 999);
+        }
+        ArrangeFromMessage();
+    }
+
+    ComPtr<IShellView> CurrentView(const Pane& pane) const {
+        ComPtr<IShellView> view;
+        if (pane.browser) pane.browser->GetCurrentView(IID_PPV_ARGS(view.GetAddressOf()));
+        return view;
+    }
+
+    void UpdateAddress(Pane& pane, bool success) {
+        auto view = CurrentView(pane);
+        auto pidl = FolderOfView(view.Get());
+        auto path = ParsingName(pidl.get());
+        if (Interrupted() || !pane.address) return;
+        if (!path.empty()) {
+            SetWindowTextW(pane.address, path.c_str());
+            auto& savedPath = saved_.paths[pane.surface.index];
+            if (savedPath != path) {
+                savedPath = std::move(path);
+                SaveWorkspace(primary_, saved_);
+            }
+        }
+        if (!success) {
+            EnableWindow(pane.buttons[kRefresh - kBack], view != nullptr);
+            Wh_Log(L"窗格 %u 导航失败", pane.surface.index + 2);
+        } else {
+            EnableWindow(pane.buttons[kRefresh - kBack], TRUE);
+        }
+    }
+
+    void Navigate(Pane& pane, UINT command) {
+        if (!pane.browser || Interrupted()) return;
+        HRESULT result = S_OK;
+        switch (command) {
+            case kBack: result = pane.browser->BrowseToIDList(nullptr, SBSP_NAVIGATEBACK); break;
+            case kForward: result = pane.browser->BrowseToIDList(nullptr, SBSP_NAVIGATEFORWARD); break;
+            case kUp: result = pane.browser->BrowseToIDList(nullptr, SBSP_PARENT); break;
+            case kRefresh:
+                if (auto view = CurrentView(pane)) result = view->Refresh();
+                break;
+            case kGo: {
+                const int length = GetWindowTextLengthW(pane.address);
+                if (length <= 0) return;
+                std::wstring path(length + 1, L'\0');
+                GetWindowTextW(pane.address, path.data(), length + 1);
+                auto pidl = ParseFolder(path.c_str());
+                if (Interrupted()) return;
+                result = pidl ? pane.browser->BrowseToIDList(pidl.get(), SBSP_ABSOLUTE) : E_INVALIDARG;
+                if (FAILED(result)) {
+                    MessageBeep(MB_ICONWARNING);
+                    SendMessageW(pane.address, EM_SETSEL, 0, -1);
+                }
+                break;
+            }
+            case kOpenInPrimary: {
+                auto folder = FolderOfView(CurrentView(pane).Get());
+                auto primary = FindPrimaryBrowser(tab_);
+                if (primary && folder && !Interrupted() && VisibleTab(GetAncestor(tab_, GA_ROOT)) == tab_) {
+                    result = primary->BrowseObject(folder.get(), SBSP_ABSOLUTE | SBSP_SAMEBROWSER);
+                }
+                break;
+            }
+            case kCut:
+                InvokeFileVerb(CurrentView(pane).Get(), SVGIO_SELECTION, "cut");
+                break;
+            case kCopy:
+                InvokeFileVerb(CurrentView(pane).Get(), SVGIO_SELECTION, "copy");
+                break;
+            case kPaste:
+                InvokeFileVerb(CurrentView(pane).Get(), SVGIO_BACKGROUND, "paste");
+                break;
+            case kChangeView: {
+                ComPtr<IFolderView2> folder;
+                FOLDERVIEWMODE mode = FVM_DETAILS;
+                int size = 0;
+                auto view = CurrentView(pane);
+                if (view && SUCCEEDED(view.As(&folder)) && SUCCEEDED(folder->GetViewModeAndIconSize(&mode, &size))) {
+                    const bool thumbnails = mode == FVM_ICON && size >= 64;
+                    result = folder->SetViewModeAndIconSize(thumbnails ? FVM_DETAILS : FVM_ICON, thumbnails ? 16 : 96);
+                }
+                break;
+            }
+        }
+        if (FAILED(result) && g_running) Wh_Log(L"窗格 %u 的导航命令失败 0x%08X", pane.surface.index + 2,
+                                                static_cast<unsigned>(result));
+    }
+
+    void InvokeFileVerb(IShellView* view, UINT object, PCSTR verb) {
+        if (!view) return;
+        ComPtr<IContextMenu> menu;
+        if (FAILED(view->GetItemObject(object, IID_PPV_ARGS(menu.GetAddressOf()))) || Interrupted()) return;
+        HMENU commands = CreatePopupMenu();
+        if (!commands) return;
+        if (SUCCEEDED(menu->QueryContextMenu(commands, 0, 1, 0x7FFF, CMF_NORMAL)) && !Interrupted()) {
+            CMINVOKECOMMANDINFO operation{};
+            operation.cbSize = sizeof(operation);
+            operation.hwnd = GetAncestor(tab_, GA_ROOT);
+            operation.lpVerb = verb;
+            operation.nShow = SW_SHOWNORMAL;
+            menu->InvokeCommand(&operation);
+        }
+        DestroyMenu(commands);
+    }
+
+    bool PaneKey(Pane& pane, MSG& msg) {
+        const bool ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+        const bool alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+        const bool shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+        const auto key = msg.wParam;
+        if (ctrl && !alt && key == 'L') {
+            SetFocus(pane.address);
+            SendMessageW(pane.address, EM_SETSEL, 0, -1);
+            return true;
+        }
+        if (msg.hwnd == pane.address && key == VK_RETURN) {
+            Navigate(pane, kGo);
+            return true;
+        }
+        if (msg.hwnd == pane.address || HasClass(msg.hwnd, WC_EDITW)) {
+            // 保留路径编辑和 Shell 重命名框的普通文本快捷键。
+            if (ctrl && !alt && !shift) {
+                switch (key) {
+                    case 'A': SendMessageW(msg.hwnd, EM_SETSEL, 0, -1); return true;
+                    case 'C': SendMessageW(msg.hwnd, WM_COPY, 0, 0); return true;
+                    case 'V': SendMessageW(msg.hwnd, WM_PASTE, 0, 0); return true;
+                    case 'X': SendMessageW(msg.hwnd, WM_CUT, 0, 0); return true;
+                }
+            }
+            return false;
+        }
+        if (alt && !ctrl) {
+            switch (key) {
+                case VK_LEFT: Navigate(pane, kBack); return true;
+                case VK_RIGHT: Navigate(pane, kForward); return true;
+                case VK_UP: Navigate(pane, kUp); return true;
+            }
+        }
+        if ((!ctrl && !alt && key == VK_F5) || (ctrl && !alt && !shift && key == 'R')) {
+            Navigate(pane, kRefresh);
+            return true;
+        }
+        auto view = CurrentView(pane);
+        HWND viewWindow = nullptr;
+        if (!view || FAILED(view->GetWindow(&viewWindow)) || !DescendantOrSelf(viewWindow, msg.hwnd)) return false;
+        if (view->TranslateAccelerator(&msg) == S_OK) return true;
+        if (Interrupted()) return true;
+        if (ctrl && !alt && !shift) {
+            switch (key) {
+                case 'C': case VK_INSERT: InvokeFileVerb(view.Get(), SVGIO_SELECTION, "copy"); return true;
+                case 'X': InvokeFileVerb(view.Get(), SVGIO_SELECTION, "cut"); return true;
+                case 'V': InvokeFileVerb(view.Get(), SVGIO_BACKGROUND, "paste"); return true;
+                case 'A': return true;
+            }
+        }
+        if (!ctrl && !alt && shift && key == VK_INSERT) {
+            InvokeFileVerb(view.Get(), SVGIO_BACKGROUND, "paste");
+            return true;
+        }
+        if (!ctrl && !alt && !shift && key == VK_DELETE) {
+            InvokeFileVerb(view.Get(), SVGIO_SELECTION, "delete");
+            return true;
+        }
+        // 防止原生 Explorer 帧将这些命令发给左上角的文件列表。
+        return (!ctrl && !alt && (key == VK_DELETE || key == VK_F2)) ||
+               (ctrl && !alt && shift && key == 'N');
     }
 
     static LRESULT CALLBACK TabProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
-        auto self = reinterpret_cast<Split*>(data)->shared_from_this();
-        if (msg == WM_DESTROY) self->Stop(false);
-        return DefSubclassProc(window, msg, wp, lp);
+        auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
+        if (msg == g_detachMessage || msg == WM_NCDESTROY) {
+            const bool cleaned = self->Detach(msg == g_detachMessage);
+            if (msg == g_detachMessage) return cleaned ? 1 : -1;
+        }
+        if (msg == g_refreshMessage) {
+            self->Refresh();
+            return 0;
+        }
+        auto result = DefSubclassProc(window, msg, wp, lp);
+        if ((msg == WM_SHOWWINDOW || msg == WM_WINDOWPOSCHANGED) && !self->slot_.view &&
+            self->saved_.mode != Layout::Single && !self->detached_ && g_running) {
+            PostMessageW(window, g_refreshMessage, 0, 0);
+        }
+        return result;
     }
 
     static LRESULT CALLBACK ParentProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
-        auto self = reinterpret_cast<Split*>(data)->shared_from_this();
-        if (msg == WM_DESTROY) self->Stop(false);
-        LRESULT result = DefSubclassProc(window, msg, wp, lp);
-        if (msg == WM_SIZE || msg == WM_DPICHANGED_AFTERPARENT) self->Arrange();
+        auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
+        if (msg == WM_DESTROY) {
+            self->ClearSurface(false);
+            if (g_running && !self->detached_) PostMessageW(self->tab_, g_refreshMessage, 0, 0);
+        }
+        auto result = DefSubclassProc(window, msg, wp, lp);
+        if (msg == WM_SIZE || msg == WM_DPICHANGED_AFTERPARENT) self->ArrangeFromMessage();
+        if (msg == WM_THEMECHANGED || msg == WM_SETTINGCHANGE || msg == WM_SYSCOLORCHANGE) self->UpdateAppearance(true);
         return result;
     }
 
     static LRESULT CALLBACK ViewProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
-        auto self = reinterpret_cast<Split*>(data)->shared_from_this();
-        if (msg == WM_DESTROY) self->Stop(false);
+        auto self = reinterpret_cast<Workspace*>(data)->shared_from_this();
+        if (msg == WM_NCDESTROY) {
+            RemoveWindowSubclass(window, ViewProc, kSubclassId);
+            self->slot_.view = nullptr;
+            if (g_running && !self->detached_) PostMessageW(self->tab_, g_refreshMessage, 0, 0);
+        }
         auto result = DefSubclassProc(window, msg, wp, lp);
-        if (msg == WM_WINDOWPOSCHANGING && !self->initializing_ && !self->stopping_ &&
-            !IsRectEmpty(&self->native_)) {
+        if (msg == WM_WINDOWPOSCHANGING && !self->clearRequested_ && self->geometry_.visible) {
             auto& pos = *reinterpret_cast<WINDOWPOS*>(lp);
             if ((pos.flags & (SWP_NOMOVE | SWP_NOSIZE)) != (SWP_NOMOVE | SWP_NOSIZE)) {
-                const RECT& rect = self->native_;
+                const RECT& rect = self->geometry_.cells[0];
                 pos.flags &= ~(SWP_NOMOVE | SWP_NOSIZE);
                 pos.x = rect.left;
                 pos.y = rect.top;
@@ -275,48 +1359,121 @@ private:
         return result;
     }
 
-    const HWND tab_, parent_, view_;
-    HWND pane_ = nullptr;
-    RECT native_{};
-    ComPtr<IExplorerBrowser> browser_;
-    std::shared_ptr<Split> owner_;
+    const HWND tab_;
+    Slot slot_{};
+    SavedLayout saved_{};
+    std::wstring primary_;
+    Geometry geometry_{};
+    Surface bar_{this, SurfaceKind::Bar};
+    Surface xDivider_{this, SurfaceKind::DividerX};
+    Surface yDivider_{this, SurfaceKind::DividerY};
+    std::array<Pane, 3> panes_{{{this, 0}, {this, 1}, {this, 2}}};
+    std::array<HWND, kLayoutNames.size()> layoutButtons_{};
+    std::array<int, 3> navigationResults_{};
+    HWND activeLabel_ = nullptr;
+    HWND tooltip_ = nullptr;
+    HFONT font_ = nullptr;
+    HFONT icons_ = nullptr;
+    HBRUSH darkBackground_ = nullptr;
+    HBRUSH darkEdit_ = nullptr;
+    std::shared_ptr<Workspace> owner_;
+    unsigned active_ = 0;
+    unsigned count_ = 0;
+    int dpi_ = USER_DEFAULT_SCREEN_DPI;
+    bool dark_ = false;
+    bool highContrast_ = false;
+    bool loaded_ = false;
     bool ole_ = false;
-    bool initialized_ = false;
-    bool initializing_ = false;
-    bool stopping_ = false;
+    bool hooks_ = false;
+    bool busy_ = false;
+    bool detached_ = false;
+    bool clearRequested_ = false;
+    bool restoreRequested_ = false;
 };
 
-// A stalled apartment must keep its callback code mapped until Explorer exits.
-void KeepModuleMapped() {
-    HMODULE module = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       reinterpret_cast<PCWSTR>(&KeepModuleMapped), &module);
+LRESULT CALLBACK SurfaceProc(HWND window, UINT msg, WPARAM wp, LPARAM lp) {
+    auto* surface = reinterpret_cast<Surface*>(GetWindowLongPtrW(window, GWLP_USERDATA));
+    if (msg == WM_NCCREATE) {
+        surface = static_cast<Surface*>(reinterpret_cast<CREATESTRUCTW*>(lp)->lpCreateParams);
+        surface->window = window;
+        SetWindowLongPtrW(window, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(surface));
+    }
+    if (!surface) return DefWindowProcW(window, msg, wp, lp);
+    auto self = surface->owner->shared_from_this();
+    if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(window, GWLP_USERDATA, 0);
+        surface->window = nullptr;
+        return DefWindowProcW(window, msg, wp, lp);
+    }
+    return self->OnSurface(*surface, msg, wp, lp);
 }
 
-LRESULT CALLBACK FrameProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    if (msg == WM_NCDESTROY || msg == g_detachMessage || !g_running) {
-        bool clean = true;
-        for (HWND tab = nullptr; (tab = FindWindowExW(window, tab, kTabClass, nullptr));) {
-            if (auto split = Split::Get(tab)) clean = split->Stop(msg != WM_NCDESTROY) && clean;
-        }
-        if (!clean) KeepModuleMapped();
-        if (msg != WM_NCDESTROY) {
-            if (HMENU menu = GetSystemMenu(window, FALSE)) {
-                DeleteMenu(menu, kSingleCommand, MF_BYCOMMAND);
-                DeleteMenu(menu, kSplitCommand, MF_BYCOMMAND);
+std::shared_ptr<Workspace> WorkspaceForWindow(HWND window) {
+    for (HWND child = window; child; child = GetAncestor(child, GA_PARENT)) {
+        if (HasClass(child, kTabClass)) return Workspace::Get(child);
+        if (HasClass(child, L"CabinetWClass")) return Workspace::Get(VisibleTab(child));
+    }
+    return {};
+}
+
+LRESULT CALLBACK MessageHook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HC_ACTION && wp == PM_REMOVE && g_running) {
+        auto& msg = *reinterpret_cast<MSG*>(lp);
+        if (msg.message == WM_KEYDOWN || msg.message == WM_SYSKEYDOWN) {
+            if (auto workspace = WorkspaceForWindow(msg.hwnd); workspace && workspace->Translate(msg)) {
+                msg.message = WM_NULL;
+                msg.wParam = 0;
+                msg.lParam = 0;
             }
+        }
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+LRESULT CALLBACK FocusHook(int code, WPARAM wp, LPARAM lp) {
+    if (code == HCBT_SETFOCUS && g_running) {
+        HWND focused = reinterpret_cast<HWND>(wp);
+        if (auto workspace = WorkspaceForWindow(focused)) workspace->UpdateFocus(focused);
+    }
+    return CallNextHookEx(nullptr, code, wp, lp);
+}
+
+UINT ModeCommand(unsigned mode) { return kMenuFirst + 0x10 * mode; }
+
+LRESULT CALLBACK FrameProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR data) {
+    if (msg == WM_NCDESTROY || msg == g_detachMessage || !g_running) {
+        if (msg != WM_NCDESTROY) {
+            if (HMENU menu = GetSystemMenu(window, FALSE)) DeleteMenu(menu, kMenuRoot, MF_BYCOMMAND);
         }
         RemoveWindowSubclass(window, FrameProc, kSubclassId);
         if (msg == g_detachMessage) return 1;
-    } else if (msg == g_startMessage || (msg == WM_SYSCOMMAND && (wp == kSplitCommand || wp == kSingleCommand))) {
+    } else if (msg == WM_INITMENUPOPUP && reinterpret_cast<HMENU>(wp) == reinterpret_cast<HMENU>(data)) {
+        auto workspace = Workspace::Get(VisibleTab(window));
+        const auto mode = workspace ? workspace->Mode() : Layout::Single;
+        CheckMenuRadioItem(reinterpret_cast<HMENU>(data), ModeCommand(0), ModeCommand(3),
+                           ModeCommand(static_cast<unsigned>(mode)), MF_BYCOMMAND);
+    } else if (msg == g_refreshMessage) {
         if (HWND tab = VisibleTab(window)) {
-            if (auto existing = Split::Get(tab)) {
-                if (wp == kSingleCommand) existing->Stop(true);
-            } else if (wp == kSplitCommand || msg == g_startMessage) {
-                if (auto slot = FindSlot(tab); slot.view) std::make_shared<Split>(tab, slot)->Start(window);
+            if (auto workspace = Workspace::Get(tab)) workspace->Refresh();
+            else if (g_startupLayout && !IsIconic(window) && FindSlot(tab).view) {
+                if (auto created = Workspace::Create(tab)) {
+                    auto mode = g_startupLayout == 4 ? Layout::Single : static_cast<Layout>(g_startupLayout);
+                    created->SetMode(mode, true);
+                }
             }
         }
         return 0;
+    } else if ((msg == WM_SYSCOMMAND || (msg == WM_COMMAND && !lp && !HIWORD(wp))) &&
+               wp >= ModeCommand(0) && wp <= ModeCommand(3) && (wp - ModeCommand(0)) % 0x10 == 0) {
+        if (HWND tab = VisibleTab(window)) {
+            const auto mode = static_cast<Layout>((wp - ModeCommand(0)) / 0x10);
+            auto workspace = Workspace::Get(tab);
+            if (!workspace && mode != Layout::Single && FindSlot(tab).view) workspace = Workspace::Create(tab);
+            if (workspace) workspace->SetMode(mode);
+        }
+        return 0;
+    } else if (msg == WM_SIZE && g_startupLayout && wp != SIZE_MINIMIZED) {
+        PostMessageW(window, g_refreshMessage, 0, 0);
     }
     return DefSubclassProc(window, msg, wp, lp);
 }
@@ -324,17 +1481,30 @@ LRESULT CALLBACK FrameProc(HWND window, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR
 void AttachFrame(HWND window) {
     if (!g_running || !IsExplorerFrame(window) || GetWindowSubclass(window, FrameProc, kSubclassId, nullptr)) return;
     HMENU menu = GetSystemMenu(window, FALSE);
-    if (!menu || GetMenuState(menu, kSingleCommand, MF_BYCOMMAND) != static_cast<UINT>(-1) ||
-        GetMenuState(menu, kSplitCommand, MF_BYCOMMAND) != static_cast<UINT>(-1) ||
-        !SetWindowSubclass(window, FrameProc, kSubclassId, 0)) return;
-    if (!AppendMenuW(menu, MF_STRING, kSplitCommand, L"多窗格：左右双窗格") ||
-        !AppendMenuW(menu, MF_STRING, kSingleCommand, L"多窗格：恢复原生单窗格")) {
-        DeleteMenu(menu, kSingleCommand, MF_BYCOMMAND);
-        DeleteMenu(menu, kSplitCommand, MF_BYCOMMAND);
-        RemoveWindowSubclass(window, FrameProc, kSubclassId);
+    if (!menu || GetMenuState(menu, kMenuRoot, MF_BYCOMMAND) != static_cast<UINT>(-1)) return;
+    HMENU layouts = CreatePopupMenu();
+    if (!layouts) return;
+    for (unsigned i = 0; i < kLayoutNames.size(); ++i) {
+        if (!AppendMenuW(layouts, MF_STRING, ModeCommand(i), kLayoutNames[i])) {
+            DestroyMenu(layouts);
+            return;
+        }
+    }
+    MENUITEMINFOW item{};
+    item.cbSize = sizeof(item);
+    item.fMask = MIIM_ID | MIIM_STRING | MIIM_SUBMENU;
+    item.wID = kMenuRoot;
+    item.hSubMenu = layouts;
+    item.dwTypeData = const_cast<PWSTR>(kMenuTitle);
+    if (!InsertMenuItemW(menu, SC_CLOSE, FALSE, &item)) {
+        DestroyMenu(layouts);
         return;
     }
-    if (g_startSplit && !IsIconic(window)) PostMessageW(window, g_startMessage, 0, 0);
+    if (!SetWindowSubclass(window, FrameProc, kSubclassId, reinterpret_cast<DWORD_PTR>(layouts))) {
+        DeleteMenu(menu, kMenuRoot, MF_BYCOMMAND);
+        return;
+    }
+    if (g_startupLayout && !IsIconic(window)) PostMessageW(window, g_refreshMessage, 0, 0);
 }
 
 LRESULT CALLBACK AttachHook(int code, WPARAM wp, LPARAM lp) {
@@ -371,12 +1541,22 @@ BOOL CALLBACK DetachExisting(HWND window, LPARAM) {
 HWND WINAPI CreateWindowHook(DWORD exStyle, LPCWSTR className, LPCWSTR title, DWORD style, int x, int y,
                              int width, int height, HWND parent, HMENU menu, HINSTANCE instance, LPVOID param) {
     HWND window = g_createWindowExW(exStyle, className, title, style, x, y, width, height, parent, menu, instance, param);
-    if (window && g_running && !(style & WS_CHILD) && IS_INTRESOURCE(className) == FALSE &&
-        className && wcscmp(className, L"CabinetWClass") == 0) AttachFrame(window);
-    if (window && g_running && g_startSplit && !IS_INTRESOURCE(className) && className &&
-        wcscmp(className, kViewClass) == 0 && HasClass(parent, L"CtrlNotifySink")) {
-        HWND frame = GetAncestor(parent, GA_ROOT);
-        if (IsExplorerFrame(frame) && !IsIconic(frame)) PostMessageW(frame, g_startMessage, 0, 0);
+    if (!window || !g_running || !className) return window;
+    const bool atom = IS_INTRESOURCE(className);
+    if (!(style & WS_CHILD) && (atom ? HasClass(window, L"CabinetWClass") : wcscmp(className, L"CabinetWClass") == 0)) {
+        AttachFrame(window);
+    }
+    if ((style & WS_CHILD) && (atom ? HasClass(window, kViewClass) : wcscmp(className, kViewClass) == 0) &&
+        HasClass(parent, L"CtrlNotifySink")) {
+        HWND direct = GetParent(parent);
+        HWND dui = GetParent(direct);
+        HWND tab = GetParent(dui);
+        if (HasClass(direct, L"DirectUIHWND") && HasClass(dui, L"DUIViewWndClassName") && HasClass(tab, kTabClass)) {
+            if (Workspace::Get(tab)) PostMessageW(tab, g_refreshMessage, 0, 0);
+            else if (g_startupLayout && IsExplorerFrame(GetParent(tab))) {
+                PostMessageW(GetParent(tab), g_refreshMessage, 0, 0);
+            }
+        }
     }
     return window;
 }
@@ -395,13 +1575,25 @@ bool SupportedWindows() {
 
 BOOL Wh_ModInit() {
     if (!SupportedWindows()) return FALSE;
-    g_attachMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Attach.1");
-    g_detachMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Detach.1");
-    g_startMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Start.1");
-    g_startSplit = Wh_GetIntSetting(L"startSplit") != 0;
-    if (!g_attachMessage || !g_detachMessage || !g_startMessage ||
-        !Wh_SetFunctionHook(reinterpret_cast<void*>(CreateWindowExW), reinterpret_cast<void*>(CreateWindowHook),
-                            reinterpret_cast<void**>(&g_createWindowExW))) return FALSE;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                            reinterpret_cast<PCWSTR>(&SurfaceProc), &g_module)) return FALSE;
+    g_attachMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Attach.2");
+    g_detachMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Detach.2");
+    g_refreshMessage = RegisterWindowMessageW(L"Ancho.ExplorerMultiPane.Refresh.2");
+    g_startupLayout = static_cast<unsigned>(std::clamp(Wh_GetIntSetting(L"startupLayout"), 0, 4));
+    g_rememberWorkspace = Wh_GetIntSetting(L"rememberWorkspace") != 0;
+    if (!g_attachMessage || !g_detachMessage || !g_refreshMessage) return FALSE;
+    WNDCLASSW surface{};
+    surface.hInstance = g_module;
+    surface.lpszClassName = kSurfaceClass;
+    surface.lpfnWndProc = SurfaceProc;
+    surface.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    if (!RegisterClassW(&surface)) return FALSE;
+    if (!Wh_SetFunctionHook(reinterpret_cast<void*>(CreateWindowExW), reinterpret_cast<void*>(CreateWindowHook),
+                            reinterpret_cast<void**>(&g_createWindowExW))) {
+        UnregisterClassW(kSurfaceClass, g_module);
+        return FALSE;
+    }
     g_running = true;
     return TRUE;
 }
@@ -412,7 +1604,23 @@ void Wh_ModAfterInit() {
 
 void Wh_ModBeforeUninit() {
     g_running = false;
+    std::vector<HWND> tabs;
+    AcquireSRWLockExclusive(&g_tabsLock);
+    tabs.swap(g_tabs);
+    ReleaseSRWLockExclusive(&g_tabsLock);
+    for (HWND tab : tabs) {
+        DWORD_PTR result = 0;
+        if ((!SendMessageTimeoutW(tab, g_detachMessage, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1500, &result) ||
+             result == static_cast<DWORD_PTR>(-1)) && IsWindow(tab)) {
+            KeepModuleMapped();
+            PostMessageW(tab, g_detachMessage, 0, 0);
+        }
+    }
     EnumWindows(DetachExisting, 0);
+}
+
+void Wh_ModUninit() {
+    if (!UnregisterClassW(kSurfaceClass, g_module)) KeepModuleMapped();
 }
 
 BOOL Wh_ModSettingsChanged(BOOL* reload) {
